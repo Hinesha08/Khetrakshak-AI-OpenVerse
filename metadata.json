@@ -1,0 +1,6 @@
+{
+  "name": "Khetrakshak AI",
+  "description": "AI-powered agricultural intelligence and crop protection platform helping Indian farmers detect crop issues, track live weather, assess frost risk, and access multilingual guidance.",
+  "requestFramePermissions": ["camera", "microphone", "geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,2 +1,20 @@
-# Khetrakshak-AI-OpenVerse
- Khetrakshak AI is an AI-powered agricultural intelligence platform that helps farmers detect crop diseases, understand weather risks, and make smarter farming decisions through machine learning, real-time weather insights, and multilingual AI assistance.
+<div align="center">
+<img width="1200" height="475" alt="GHBanner" src="https://ai.google.dev/static/site-assets/images/share-ais-513315318.png" />
+</div>
+
+# Run and deploy your AI Studio app
+
+This contains everything you need to run your app locally.
+
+View your app in AI Studio: https://ai.studio/apps/566163f9-a9ca-4add-a2c6-535f067baab5
+
+## Run Locally
+
+**Prerequisites:**  Node.js
+
+
+1. Install dependencies:
+   `npm install`
+2. Set the `GEMINI_API_KEY` in [.env.local](.env.local) to your Gemini API key
+3. Run the app:
+   `npm run dev`

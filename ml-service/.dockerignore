@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.env
+.env.*
+training/
+tests/
+models/.gitkeep
+models/README.md
+README.md
+requirements-dev.txt
