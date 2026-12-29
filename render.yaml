@@ -1,0 +1,30 @@
+# Render Blueprint for the separate Python FastAPI MobileNetV2 ML inference service.
+# Does NOT duplicate the existing React + Express web app.
+# NOTE: tensorflow-cpu + Keras 3.15.1 can exceed 512 MB RAM on Render Free/Starter tiers.
+# Select a plan with >= 2 GB RAM (e.g., Standard) or confirm memory usage in Render logs.
+services:
+  - type: web
+    name: khetrakshak-ml-service
+    runtime: docker
+    rootDir: ml-service
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: MODEL_PATH
+        value: /app/models/khetrakshak_mobilenetv2.keras
+      - key: LABELS_PATH
+        value: /app/models/class_labels.json
+      - key: PREPROCESSING_MODE
+        value: auto
+      - key: CONFIDENCE_THRESHOLD
+        value: "0.65"
+      - key: TOP2_MARGIN_THRESHOLD
+        value: "0.10"
+      - key: CROP_MASS_THRESHOLD
+        value: "0.50"
+      - key: MAX_UPLOAD_MB
+        value: "8"
+      - key: ML_INFERENCE_API_KEY
+        sync: false

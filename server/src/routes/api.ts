@@ -40,7 +40,7 @@ import {
   updateProfileSchema,
 } from '../validators/schemas';
 
-const ALLOWED_IMAGE_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp']);
+const ALLOWED_IMAGE_MIMES = new Set(['image/jpeg', 'image/jpg', 'image/png', 'image/webp']);
 
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -49,7 +49,8 @@ const upload = multer({
     files: 1,
   },
   fileFilter: (_req, file, cb) => {
-    if (!ALLOWED_IMAGE_MIMES.has(file.mimetype.toLowerCase())) {
+    const mime = (file.mimetype || '').toLowerCase();
+    if (!ALLOWED_IMAGE_MIMES.has(mime) && mime !== '' && mime !== 'application/octet-stream') {
       cb(new Error('INVALID_FILE_TYPE: Only JPG, JPEG, PNG, and WebP allowed.'));
       return;
     }
@@ -65,7 +66,17 @@ const asyncHandler =
 
 export const apiRouter = Router();
 
-// --- Public reference & integration status ---
+// --- Public health, reference & integration status ---
+apiRouter.get('/health', (_req, res) => {
+  res.json({
+    success: true,
+    status: 'ok',
+    service: 'khetrakshak-api',
+    mlConfigured: Boolean(env.mlInferenceUrl),
+    geminiConfigured: Boolean(env.geminiApiKey),
+  });
+});
+
 apiRouter.get('/locations', (_req, res) => {
   res.json({ success: true, states: INDIA_LOCATIONS, commonCrops: COMMON_CROPS });
 });

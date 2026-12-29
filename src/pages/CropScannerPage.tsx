@@ -16,7 +16,8 @@ import { ApiError, apiRequest } from '../lib/api';
 import { DiseaseReport, LanguageCode, MlServiceHealthSummary } from '../types/app';
 import { PageHeader } from '../components/ui';
 
-const ALLOWED_TYPES = ['image/jpeg', 'image/png', 'image/webp'];
+const ALLOWED_TYPES = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp'];
+const ALLOWED_EXT_RE = /\.(jpe?g|png|webp)$/i;
 const MAX_BYTES = 8 * 1024 * 1024;
 
 // Initial ML development crops supported by our upcoming MobileNetV2 service
@@ -55,18 +56,35 @@ export function CropScannerPage() {
   const [configNotice, setConfigNotice] = useState<string | null>(null);
   const [resultReport, setResultReport] = useState<DiseaseReport | null>(null);
   const [mlHealth, setMlHealth] = useState<MlServiceHealthSummary | null>(null);
+  const [checkingHealth, setCheckingHealth] = useState(false);
   const [explaining, setExplaining] = useState(false);
   const [explanation, setExplanation] = useState<{ language: LanguageCode; text: string } | null>(null);
   const [explainError, setExplainError] = useState<string | null>(null);
 
+  const checkHealth = async () => {
+    setCheckingHealth(true);
+    try {
+      const res = await apiRequest<{ health: MlServiceHealthSummary }>('/disease/health');
+      setMlHealth(res.health);
+    } catch {
+      setMlHealth(null);
+    } finally {
+      setCheckingHealth(false);
+    }
+  };
+
   useEffect(() => {
     let active = true;
+    setCheckingHealth(true);
     apiRequest<{ health: MlServiceHealthSummary }>('/disease/health')
       .then((res) => {
         if (active) setMlHealth(res.health);
       })
       .catch(() => {
         if (active) setMlHealth(null);
+      })
+      .finally(() => {
+        if (active) setCheckingHealth(false);
       });
     return () => {
       active = false;
@@ -122,7 +140,11 @@ export function CropScannerPage() {
     setError(null);
     setConfigNotice(null);
     setResultReport(null);
-    if (!ALLOWED_TYPES.includes(file.type)) {
+    const normalizedType = (file.type || '').toLowerCase();
+    const isAllowedType =
+      ALLOWED_TYPES.includes(normalizedType) ||
+      (!normalizedType && ALLOWED_EXT_RE.test(file.name));
+    if (!isAllowedType) {
       setError('Unsupported image format. Please select a JPG, JPEG, PNG, or WebP photograph.');
       return;
     }
@@ -342,21 +364,32 @@ export function CropScannerPage() {
           </div>
         </div>
       ) : mlUnavailable ? (
-        <div className="mb-6 p-4 bg-[#F0EFE6] border border-[#D4D6CA] rounded-xl flex items-start gap-3 text-sm text-[#46564C] surface-card">
-          <Info className="w-5 h-5 text-[#143D32] shrink-0 mt-0.5" />
-          <div className="space-y-1">
-            <p className="font-semibold text-[#101C18]">
-              {mlHealth?.status === 'model_not_loaded'
-                ? 'FastAPI ML service reachable — trained model weights pending.'
-                : mlHealth?.status === 'unreachable'
-                  ? 'ML inference service is currently unreachable.'
-                  : 'Automated disease detection is currently being configured.'}
-            </p>
-            <p className="text-xs leading-relaxed">
-              {mlHealth?.message ||
-                'Your image can be prepared for analysis, but a verified ML diagnosis is not yet available. Live camera capture, file validation, and secure backend routing remain active without fabricating predictions.'}
-            </p>
+        <div className="mb-6 p-4 bg-[#F0EFE6] border border-[#D4D6CA] rounded-xl flex items-start justify-between gap-3 text-sm text-[#46564C] surface-card">
+          <div className="flex items-start gap-3">
+            <Info className="w-5 h-5 text-[#143D32] shrink-0 mt-0.5" />
+            <div className="space-y-1">
+              <p className="font-semibold text-[#101C18]">
+                {mlHealth?.status === 'model_not_loaded'
+                  ? 'FastAPI ML service reachable — trained model weights pending.'
+                  : mlHealth?.status === 'unreachable'
+                    ? 'ML inference service is currently unreachable.'
+                    : 'Automated disease detection is currently being configured.'}
+              </p>
+              <p className="text-xs leading-relaxed">
+                {mlHealth?.message ||
+                  'Your image can be prepared for analysis, but a verified ML diagnosis is not yet available. Live camera capture, file validation, and secure backend routing remain active without fabricating predictions.'}
+              </p>
+            </div>
           </div>
+          <button
+            type="button"
+            onClick={checkHealth}
+            disabled={checkingHealth}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-[#143D32] bg-white border border-[#D4D6CA] rounded-lg hover:border-[#143D32] disabled:opacity-60 shrink-0 cursor-pointer"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${checkingHealth ? 'animate-spin' : ''}`} />
+            {checkingHealth ? 'Checking...' : 'Check status'}
+          </button>
         </div>
       ) : null}
 
@@ -376,7 +409,16 @@ export function CropScannerPage() {
                   <button
                     key={item.id}
                     type="button"
-                    onClick={() => setSelectedCrop(item.id)}
+                    onClick={() => {
+                      if (item.id !== selectedCrop) {
+                        setSelectedCrop(item.id);
+                        setResultReport(null);
+                        setExplanation(null);
+                        setExplainError(null);
+                        setError(null);
+                        setConfigNotice(null);
+                      }
+                    }}
                     className={`p-3 rounded-lg border text-left cursor-pointer crop-card ${
                       active
                         ? 'bg-[#143D32] text-white border-[#143D32] crop-card-selected'
@@ -637,7 +679,13 @@ export function CropScannerPage() {
               onClick={handleAnalyze}
               className="w-full sm:w-auto px-6 py-3 text-sm font-semibold bg-[#143D32] text-white rounded-lg hover:bg-[#245B45] btn-depth disabled:opacity-50 cursor-pointer"
             >
-              {submitting ? 'Validating & Submitting...' : 'Prepare & Submit Image'}
+              {submitting
+                ? mlReady
+                  ? 'Analyzing Leaf...'
+                  : 'Validating & Submitting...'
+                : mlReady
+                  ? 'Analyze Leaf Health'
+                  : 'Prepare & Submit Image'}
             </button>
           </div>
         </div>
@@ -672,7 +720,9 @@ export function CropScannerPage() {
                   {resultReport.result.prediction}
                 </h2>
                 <p className="font-mono text-sm text-[#143D32] tabular-nums mt-1">
-                  Model confidence: {(resultReport.result.confidence * 100).toFixed(1)}%
+                  {resultReport.result.crop_matches === false
+                    ? `Selected-crop match probability: ${(resultReport.result.confidence * 100).toFixed(1)}%`
+                    : `Model confidence: ${(resultReport.result.confidence * 100).toFixed(1)}%`}
                 </p>
                 {resultReport.result.second_best_prediction && (
                   <p className="text-xs text-[#56665C] font-mono tabular-nums mt-0.5">
