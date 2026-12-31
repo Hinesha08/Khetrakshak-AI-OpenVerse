@@ -9,7 +9,8 @@ Strict guarantee:
 
 from __future__ import annotations
 
-from typing import List
+import logging
+from typing import Dict, List
 
 import numpy as np
 
@@ -17,6 +18,8 @@ from app.config import SUPPORTED_CROPS_LOWER, UNCERTAINTY_MESSAGE, Settings
 from app.knowledge_base import get_metadata, parse_label_parts
 from app.model_loader import ModelRegistry
 from app.schemas import ClassProbability, PredictResponse
+
+logger = logging.getLogger("khetrakshak.ml.prediction")
 
 
 def normalize_crop_name(raw_crop: str | None) -> str | None:
@@ -83,11 +86,17 @@ def build_prediction_response(
             top_probabilities=[],
         )
 
-    # 1. Global top prediction check (detects cross-crop mismatch without leaking the other crop's disease)
+    # 1. Aggregate total probability mass per crop so multi-class crops (e.g. Tomato: 10)
+    # cannot unfairly defeat fewer-class crops (e.g. Potato: 3) on a single split-probability class.
+    crop_masses: Dict[str, float] = {}
+    for idx, lbl in enumerate(labels):
+        lbl_crop, _ = parse_label_parts(lbl)
+        key = lbl_crop.lower()
+        crop_masses[key] = crop_masses.get(key, 0.0) + float(probabilities[idx])
+
     global_top_idx = int(np.argmax(probabilities))
     global_top_label = labels[global_top_idx]
     global_top_crop, _ = parse_label_parts(global_top_label)
-    crop_matches = global_top_crop.lower() == canonical_crop.lower()
 
     # 2. Restrict candidate disease classes strictly to the farmer's selected crop
     crop_indices = [
@@ -96,16 +105,31 @@ def build_prediction_response(
     ]
     crop_probs = np.array([float(probabilities[idx]) for idx in crop_indices], dtype=np.float32)
     crop_mass = float(np.sum(crop_probs))
+    max_other_crop_mass = max(
+        (mass for crop_key, mass in crop_masses.items() if crop_key != canonical_crop.lower()),
+        default=0.0,
+    )
+    crop_matches = (
+        crop_mass >= settings.crop_mass_threshold
+        and crop_mass >= max_other_crop_mass
+    )
 
-    if not crop_matches or crop_mass < settings.crop_mass_threshold:
-        # Never leak another crop's disease name or probabilities into this crop's response
-        selected_top_prob = float(np.max(crop_probs)) if len(crop_probs) > 0 else 0.0
+    if not crop_matches:
+        # Never leak another crop's disease name or probabilities into this crop's response.
+        # Report the true aggregated selected-crop probability mass (sum of its classes).
+        logger.info(
+            "Prediction crop mismatch: requested=%s crop_mass=%.4f global_top_crop=%s masses=%s",
+            canonical_crop,
+            crop_mass,
+            global_top_crop,
+            {k: round(v, 4) for k, v in sorted(crop_masses.items())},
+        )
         return PredictResponse(
             success=True,
             crop=canonical_crop,
             supported_crop=canonical_crop,
             prediction="Uncertain — Unable to Reliably Identify",
-            confidence=round(selected_top_prob, 4),
+            confidence=round(min(1.0, max(0.0, crop_mass)), 4),
             supported=True,
             prediction_status="uncertain",
             model_version=registry.model_version,
@@ -153,6 +177,14 @@ def build_prediction_response(
 
     # 4. Enforce confidence & top-2 margin thresholds before returning a confident condition
     if top_prob < settings.confidence_threshold or margin < settings.margin_threshold:
+        logger.info(
+            "Prediction uncertain: requested=%s crop_mass=%.4f top_prob=%.4f margin=%.4f global_top_crop=%s",
+            canonical_crop,
+            crop_mass,
+            top_prob,
+            margin,
+            global_top_crop,
+        )
         return PredictResponse(
             success=True,
             crop=canonical_crop,

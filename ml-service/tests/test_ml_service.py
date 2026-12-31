@@ -399,3 +399,61 @@ def test_predict_uses_callable_model_with_training_false(client):
     body = res.json()
     assert body["prediction_status"] == "confident"
     assert body["crop"] == "Tomato"
+
+
+def test_predict_potato_mismatch_reports_aggregated_crop_mass(client):
+    tc, app = client
+    # Potato classes (indices 4, 5, 6) sum to 0.28 + 0.10 + 0.04 = 0.42 (< 0.50).
+    # Response confidence must report the aggregated 0.42, not just max 0.28.
+    probs = [0.00] * len(TEST_LABELS)
+    probs[4] = 0.28  # Potato___Early_blight
+    probs[5] = 0.10  # Potato___Late_blight
+    probs[6] = 0.04  # Potato___healthy
+    probs[8] = 0.58  # Tomato___Early_blight
+    _attach_stub_model(app.state.registry, probs)
+
+    res = tc.post(
+        "/predict",
+        data={"crop": "Potato"},
+        files={"file": ("potato.png", _make_png_bytes(), "image/png")},
+    )
+    assert res.status_code == 200
+    raw_text = res.text.lower()
+    body = res.json()
+    assert body["prediction_status"] == "uncertain"
+    assert body["crop_matches"] is False
+    assert np.isclose(body["confidence"], 0.42, atol=1e-4)
+    assert body["top_probabilities"] == []
+    assert body["second_best_prediction"] is None
+    assert "tomato" not in raw_text
+
+
+def test_predict_potato_split_mass_keeps_crop_match_but_stays_uncertain(client):
+    tc, app = client
+    # Potato classes sum to 0.28 + 0.24 + 0.06 = 0.58 (>= 0.50 and highest crop mass),
+    # even though a single Tomato class (0.30) exceeds the top single Potato class (0.28).
+    # Must match Potato, show Potato top probabilities without leaking Tomato, and STILL
+    # return uncertain because 0.28 < confidence_threshold (0.65).
+    probs = [0.005] * len(TEST_LABELS)
+    probs[4] = 0.28  # Potato___Early_blight
+    probs[5] = 0.24  # Potato___Late_blight
+    probs[6] = 0.06  # Potato___healthy
+    probs[8] = 0.30  # Tomato___Early_blight (single foreign class > 0.28, Tomato mass < 0.40)
+    _attach_stub_model(app.state.registry, probs)
+
+    res = tc.post(
+        "/predict",
+        data={"crop": "Potato"},
+        files={"file": ("potato.png", _make_png_bytes(), "image/png")},
+    )
+    assert res.status_code == 200
+    raw_text = res.text.lower()
+    body = res.json()
+    assert body["crop_matches"] is True
+    assert body["prediction_status"] == "uncertain"
+    assert body["requires_expert_review"] is True
+    assert np.isclose(body["confidence"], 0.28, atol=1e-4)
+    assert len(body["top_probabilities"]) == 3
+    assert all(tp["crop"] == "Potato" for tp in body["top_probabilities"])
+    assert body["second_best_prediction"]["crop"] == "Potato"
+    assert "tomato" not in raw_text
