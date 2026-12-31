@@ -56,6 +56,8 @@ export interface Crop {
   updatedAt: string;
 }
 
+export type WeatherSource = 'open-meteo' | 'met-norway';
+
 export interface WeatherCurrent {
   latitude: number;
   longitude: number;
@@ -74,7 +76,7 @@ export interface WeatherCurrent {
   soilTemperature0cmC: number | null;
   soilTemperature6cmC: number | null;
   isDay: boolean;
-  source: 'open-meteo';
+  source: WeatherSource;
   fetchedAt: string;
 }
 
@@ -121,7 +123,7 @@ export interface WeatherForecast {
   hourly: WeatherHourlyPoint[];
   daily: WeatherDailyPoint[];
   alerts: DerivedWeatherAlert[];
-  source: 'open-meteo';
+  source: WeatherSource;
   fetchedAt: string;
   cached: boolean;
   stale?: boolean;

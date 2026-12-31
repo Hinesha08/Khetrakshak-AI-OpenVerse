@@ -51,6 +51,177 @@ const inFlightHistory = new Map<string, Promise<WeatherHistoryResult>>();
 let historyCooldownUntil = 0;
 let consecutiveHistory429 = 0;
 
+const DEFAULT_MET_NORWAY_BASE_URL = 'https://api.met.no/weatherapi/locationforecast/2.0';
+const MET_NORWAY_USER_AGENT = 'KhetrakshakAI/1.0 (https://github.com/Hinesha08/Khetrakshak-AI-OpenVerse)';
+let metNorwayBaseUrl: string | null = DEFAULT_MET_NORWAY_BASE_URL;
+
+export function setMetNorwayBaseUrlForTests(url: string | null): void {
+  metNorwayBaseUrl = url ? url.replace(/\/+$/, '') : null;
+}
+
+function formatUtcToLocalIsoMinute(utcIso: string, timezone: string): string {
+  const d = new Date(utcIso);
+  if (!Number.isFinite(d.getTime())) return utcIso.slice(0, 16);
+  try {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: timezone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }).formatToParts(d);
+    const get = (type: string) => parts.find((p) => p.type === type)?.value || '00';
+    const hourRaw = get('hour');
+    const hour = hourRaw === '24' ? '00' : hourRaw;
+    return `${get('year')}-${get('month')}-${get('day')}T${hour}:${get('minute')}`;
+  } catch {
+    return utcIso.slice(0, 16);
+  }
+}
+
+function computeMagnusDewPointC(tempC: number | null, rhPct: number | null): number | null {
+  if (tempC === null || rhPct === null || rhPct <= 0 || rhPct > 100) return null;
+  const a = 17.625;
+  const b = 243.04;
+  const gamma = Math.log(rhPct / 100) + (a * tempC) / (b + tempC);
+  const dp = (b * gamma) / (a - gamma);
+  return Number.isFinite(dp) ? Number(dp.toFixed(1)) : null;
+}
+
+async function fetchMetNorwayForecast(
+  lat: number,
+  lon: number,
+  timezone: string
+): Promise<WeatherForecast> {
+  if (!metNorwayBaseUrl) {
+    throw new Error('WEATHER_FALLBACK_DISABLED');
+  }
+  const url = new URL(`${metNorwayBaseUrl}/compact`);
+  url.searchParams.set('lat', lat.toFixed(4));
+  url.searchParams.set('lon', lon.toFixed(4));
+
+  const response = await fetch(url.toString(), {
+    signal: AbortSignal.timeout(10000),
+    headers: {
+      Accept: 'application/json',
+      'User-Agent': MET_NORWAY_USER_AGENT,
+    },
+  });
+  if (!response.ok) {
+    throw new Error(`MET_NORWAY_HTTP_${response.status}`);
+  }
+
+  const json = (await response.json()) as Record<string, any>;
+  const timeseries: any[] = Array.isArray(json?.properties?.timeseries)
+    ? json.properties.timeseries
+    : [];
+  if (timeseries.length === 0) {
+    throw new Error('MET_NORWAY_INVALID_PAYLOAD');
+  }
+
+  const fetchedAt = new Date().toISOString();
+  const hourly: WeatherHourlyPoint[] = timeseries.slice(0, 72).map((entry) => {
+    const details = entry?.data?.instant?.details || {};
+    const tempC = asNullableNumber(details.air_temperature);
+    const rhPct = asNullableNumber(details.relative_humidity);
+    const windMs = asNullableNumber(details.wind_speed);
+    const precip1h = asNullableNumber(entry?.data?.next_1_hours?.details?.precipitation_amount);
+    const localTime = formatUtcToLocalIsoMinute(String(entry?.time || fetchedAt), timezone);
+    return {
+      time: localTime,
+      temperatureC: tempC,
+      relativeHumidityPct: rhPct,
+      dewPointC: computeMagnusDewPointC(tempC, rhPct),
+      precipitationMm: precip1h,
+      precipitationProbabilityPct: null,
+      windSpeedKmh: windMs !== null ? Number((windMs * 3.6).toFixed(1)) : null,
+      cloudCoverPct: asNullableNumber(details.cloud_area_fraction),
+      soilTemperature0cmC: null,
+      soilTemperature6cmC: null,
+      weatherCode: null,
+    };
+  });
+
+  // Aggregate daily summary from real timeseries entries
+  const dayBuckets = new Map<
+    string,
+    { temps: number[]; precip: number; hasPrecip: boolean; winds: number[] }
+  >();
+  for (const h of hourly) {
+    const dateKey = h.time.slice(0, 10);
+    let bucket = dayBuckets.get(dateKey);
+    if (!bucket) {
+      bucket = { temps: [], precip: 0, hasPrecip: false, winds: [] };
+      dayBuckets.set(dateKey, bucket);
+    }
+    if (h.temperatureC !== null) bucket.temps.push(h.temperatureC);
+    if (h.precipitationMm !== null) {
+      bucket.precip += h.precipitationMm;
+      bucket.hasPrecip = true;
+    }
+    if (h.windSpeedKmh !== null) bucket.winds.push(h.windSpeedKmh);
+  }
+  const daily: WeatherDailyPoint[] = Array.from(dayBuckets.entries())
+    .slice(0, 7)
+    .map(([date, b]) => ({
+      date,
+      tempMinC: b.temps.length ? Number(Math.min(...b.temps).toFixed(1)) : null,
+      tempMaxC: b.temps.length ? Number(Math.max(...b.temps).toFixed(1)) : null,
+      precipitationSumMm: b.hasPrecip ? Number(b.precip.toFixed(1)) : null,
+      precipitationProbabilityMaxPct: null,
+      windSpeedMaxKmh: b.winds.length ? Number(Math.max(...b.winds).toFixed(1)) : null,
+      weatherCode: null,
+      sunrise: null,
+      sunset: null,
+    }));
+
+  const first = hourly[0];
+  const firstDetails = timeseries[0]?.data?.instant?.details || {};
+  const symbolCode = String(
+    timeseries[0]?.data?.next_1_hours?.summary?.symbol_code ||
+      timeseries[0]?.data?.next_6_hours?.summary?.symbol_code ||
+      ''
+  );
+  const current: WeatherCurrent = {
+    latitude: asNullableNumber(json?.geometry?.coordinates?.[1]) ?? lat,
+    longitude: asNullableNumber(json?.geometry?.coordinates?.[0]) ?? lon,
+    timezone,
+    observedAt: first.time,
+    temperatureC: first.temperatureC,
+    apparentTemperatureC: null,
+    relativeHumidityPct: first.relativeHumidityPct,
+    dewPointC: first.dewPointC,
+    precipitationMm: first.precipitationMm,
+    rainMm: first.precipitationMm,
+    cloudCoverPct: first.cloudCoverPct,
+    windSpeedKmh: first.windSpeedKmh,
+    windDirectionDeg: asNullableNumber(firstDetails.wind_from_direction),
+    weatherCode: null,
+    soilTemperature0cmC: null,
+    soilTemperature6cmC: null,
+    isDay: !symbolCode.includes('night'),
+    source: 'met-norway',
+    fetchedAt,
+  };
+
+  return {
+    latitude: current.latitude,
+    longitude: current.longitude,
+    timezone,
+    current,
+    hourly,
+    daily,
+    alerts: deriveAlertsFromForecast(hourly, daily),
+    source: 'met-norway',
+    fetchedAt,
+    cached: false,
+    stale: false,
+    staleReason: null,
+  };
+}
+
 let diskPersistenceEnabled = true;
 let diskCacheLoaded = false;
 
@@ -261,6 +432,23 @@ export async function fetchWeatherForecast(
         staleReason: 'Open-Meteo is temporarily rate limited (HTTP 429). Showing last real cached forecast.',
       };
     }
+    if (metNorwayBaseUrl) {
+      try {
+        const fallback = await fetchMetNorwayForecast(lat, lon, timezone);
+        const storedAt = Date.now();
+        setBoundedCache(forecastCache, key, {
+          data: fallback,
+          expiresAt: storedAt + FORECAST_CACHE_TTL_MS,
+          staleUntil: storedAt + FORECAST_STALE_TTL_MS,
+        });
+        saveDiskCache();
+        console.warn('[Weather] Open-Meteo in 429 cooldown; served real forecast from MET Norway.');
+        return fallback;
+      } catch (fallbackErr) {
+        const msg = fallbackErr instanceof Error ? fallbackErr.message : 'fallback failed';
+        console.warn(`[Weather] MET Norway fallback failed during cooldown: ${msg}`);
+      }
+    }
     throw new Error('WEATHER_UPSTREAM_ERROR: Open-Meteo returned HTTP 429');
   }
 
@@ -339,17 +527,36 @@ export async function fetchWeatherForecast(
             `[Weather] Open-Meteo returned HTTP 429 (count=${consecutiveForecast429}); cooling down for ${Math.round(cooldownMs / 1000)}s.`
           );
         }
-        if (usableStale && (response.status === 429 || response.status >= 500)) {
-          console.warn(`[Weather] Serving stale cached forecast after HTTP ${response.status}.`);
-          return {
-            ...usableStale,
-            cached: true,
-            stale: true,
-            staleReason:
-              response.status === 429
-                ? 'Open-Meteo is temporarily rate limited (HTTP 429). Showing last real cached forecast.'
-                : `Open-Meteo returned HTTP ${response.status}. Showing last real cached forecast.`,
-          };
+        if (response.status === 429 || response.status >= 500) {
+          if (usableStale) {
+            console.warn(`[Weather] Serving stale cached forecast after HTTP ${response.status}.`);
+            return {
+              ...usableStale,
+              cached: true,
+              stale: true,
+              staleReason:
+                response.status === 429
+                  ? 'Open-Meteo is temporarily rate limited (HTTP 429). Showing last real cached forecast.'
+                  : `Open-Meteo returned HTTP ${response.status}. Showing last real cached forecast.`,
+            };
+          }
+          if (metNorwayBaseUrl) {
+            try {
+              const fallback = await fetchMetNorwayForecast(lat, lon, timezone);
+              const storedAt = Date.now();
+              setBoundedCache(forecastCache, key, {
+                data: fallback,
+                expiresAt: storedAt + FORECAST_CACHE_TTL_MS,
+                staleUntil: storedAt + FORECAST_STALE_TTL_MS,
+              });
+              saveDiskCache();
+              console.warn(`[Weather] Open-Meteo returned HTTP ${response.status}; served real forecast from MET Norway.`);
+              return fallback;
+            } catch (fallbackErr) {
+              const msg = fallbackErr instanceof Error ? fallbackErr.message : 'fallback failed';
+              console.warn(`[Weather] MET Norway fallback failed: ${msg}`);
+            }
+          }
         }
         throw new Error(`WEATHER_UPSTREAM_ERROR: Open-Meteo returned HTTP ${response.status}`);
       }

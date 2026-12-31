@@ -126,10 +126,12 @@ export function WeatherPage() {
 
   const insights = forecast ? deriveCropInsights(forecast, farmCropNames) : [];
 
+  const sourceLabel = forecast?.source === 'met-norway' ? 'MET Norway' : 'Open-Meteo';
+
   return (
     <div>
       <PageHeader
-        kicker={`Open-Meteo Live Feed · ${farm.district}, ${farm.state}`}
+        kicker={`${sourceLabel} Live Feed · ${farm.district}, ${farm.state}`}
         title="Weather Intelligence"
         description="Clearly separating current observed readings from 48-hour and 7-day forecast trends."
         action={
@@ -183,7 +185,9 @@ export function WeatherPage() {
 
           {/* Contextual Crop Insights from Real Forecast */}
           <div className="bg-[#F0EFE6] border border-[#E2E3D9] rounded-xl p-5 space-y-2">
-            <p className="text-xs font-semibold text-[#143D32]">Forecast Crop Insights (Derived from Open-Meteo 48h Forecast)</p>
+            <p className="text-xs font-semibold text-[#143D32]">
+              Forecast Crop Insights (Derived from {sourceLabel} 48h Forecast)
+            </p>
             <ul className="space-y-1.5 text-sm text-[#36443B] list-disc pl-5">
               {insights.map((ins, i) => (
                 <li key={i}>{ins}</li>
@@ -199,6 +203,13 @@ export function WeatherPage() {
                   <span className="font-semibold">{al.title}:</span> {al.detail}
                 </div>
               ))}
+            </div>
+          )}
+
+          {forecast.stale && (
+            <div className="p-3.5 text-xs text-[#92400E] bg-[#FFFBEB] border border-[#FDE68A] rounded-xl">
+              Showing stale cached weather from {forecast.fetchedAt.slice(0, 16).replace('T', ' ')} UTC.{' '}
+              {forecast.staleReason || 'Live refresh temporarily unavailable.'}
             </div>
           )}
 

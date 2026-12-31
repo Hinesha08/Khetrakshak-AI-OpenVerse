@@ -164,7 +164,8 @@ export function DashboardPage() {
               <div className="flex items-start justify-between gap-4 mb-5">
                 <div>
                   <p className="text-xs text-[#56665C] mb-1">
-                    Observed &amp; 24-Hour Forecast · Open-Meteo
+                    Observed &amp; 24-Hour Forecast ·{' '}
+                    {forecast?.source === 'met-norway' ? 'MET Norway' : 'Open-Meteo'}
                   </p>
                   <h2 className="font-display text-2xl font-semibold text-[#101C18]">
                     {selectedFarm.name}
@@ -291,7 +292,8 @@ export function DashboardPage() {
                     </div>
                   )}
                   <p className="text-xs text-[#78877D] mt-2 font-mono tabular-nums">
-                    Observed {forecast.current.observedAt.replace('T', ' ')} · {forecast.timezone}
+                    Observed {forecast.current.observedAt.replace('T', ' ')} · {forecast.timezone} ·{' '}
+                    {forecast.source === 'met-norway' ? 'MET Norway' : 'Open-Meteo'}
                     {forecast.stale ? ' · stale cached' : forecast.cached ? ' · cached' : ''}
                   </p>
                 </>
