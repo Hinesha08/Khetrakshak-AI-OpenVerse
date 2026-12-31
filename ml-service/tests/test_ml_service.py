@@ -367,3 +367,35 @@ def test_labels_reader_accepts_object_schema_and_rejects_duplicates(tmp_path: Pa
     dup_file.write_text(json.dumps({"labels": ["Apple___healthy", "Apple___healthy"]}), encoding="utf-8")
     with pytest.raises(ValueError, match="Duplicate"):
         read_labels_file(dup_file)
+
+
+def test_predict_uses_callable_model_with_training_false(client):
+    tc, app = client
+    calls = []
+
+    class _CallableStub:
+        def __call__(self, batch, training=None):
+            calls.append((batch.shape, training))
+            probs = [0.002] * len(TEST_LABELS)
+            probs[8] = 0.90  # Tomato___Early_blight
+            probs[9] = 0.05  # Tomato___Late_blight
+            return np.asarray([probs], dtype=np.float32)
+
+    reg = app.state.registry
+    reg._model = _CallableStub()  # noqa: SLF001
+    reg._class_labels = list(TEST_LABELS)  # noqa: SLF001
+    reg._model_version = "callable-stub-v1"  # noqa: SLF001
+    reg._image_size = 224  # noqa: SLF001
+    reg._has_builtin_preprocessing = True  # noqa: SLF001
+    reg._load_error = None  # noqa: SLF001
+
+    res = tc.post(
+        "/predict",
+        data={"crop": "Tomato"},
+        files={"file": ("leaf.png", _make_png_bytes(), "image/png")},
+    )
+    assert res.status_code == 200
+    assert calls == [((1, 224, 224, 3), False)]
+    body = res.json()
+    assert body["prediction_status"] == "confident"
+    assert body["crop"] == "Tomato"

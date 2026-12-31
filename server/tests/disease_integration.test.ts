@@ -19,6 +19,7 @@ type MockBehavior =
   | { kind: 'low_confidence'; crop: string; confidence: number }
   | { kind: 'crop_mismatch'; crop: string; foreignCrop: string }
   | { kind: 'model_not_loaded' }
+  | { kind: 'transient_502'; failuresBeforeSuccess: number; crop: string; prediction: string; confidence: number }
   | { kind: 'timeout'; delayMs: number }
   | { kind: 'invalid_json' };
 
@@ -26,6 +27,7 @@ let appServer: http.Server;
 let appBaseUrl = '';
 let mockMlServer: http.Server;
 let mockMlUrl = '';
+let predictAttemptsSeen = 0;
 let mockBehavior: MockBehavior = {
   kind: 'confident',
   crop: 'Tomato',
@@ -99,9 +101,35 @@ before(async () => {
     }
 
     if (req.url === '/predict' && req.method === 'POST') {
+      predictAttemptsSeen += 1;
       // Drain incoming multipart body
       req.resume();
       req.on('end', () => {
+        if (mockBehavior.kind === 'transient_502') {
+          if (predictAttemptsSeen <= mockBehavior.failuresBeforeSuccess) {
+            res.writeHead(502, { 'Content-Type': 'text/plain' });
+            res.end('Bad Gateway');
+            return;
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              success: true,
+              crop: mockBehavior.crop,
+              supported_crop: mockBehavior.crop,
+              prediction: mockBehavior.prediction,
+              confidence: mockBehavior.confidence,
+              supported: true,
+              prediction_status: 'confident',
+              model_version: 'mock-test-v1',
+              crop_matches: true,
+              possible_symptoms: ['Dark spots on leaves.'],
+              recommended_next_steps: ['Confirm with local KVK.'],
+              requires_expert_review: false,
+            })
+          );
+          return;
+        }
         if (mockBehavior.kind === 'timeout') {
           setTimeout(() => {
             if (!res.writableEnded) {
@@ -376,8 +404,10 @@ describe('Khetrakshak AI ML Disease Pipeline Integration', () => {
     assert.equal(body.code, 'ML_SERVICE_NOT_CONFIGURED');
   });
 
-  it('returns honest 503 MODEL_NOT_LOADED when ML service has no weights', async () => {
+  it('returns honest 503 MODEL_NOT_LOADED when ML service has no weights without retrying', async () => {
     env.mlInferenceUrl = mockMlUrl;
+    env.mlInferenceTimeoutMs = 5000;
+    predictAttemptsSeen = 0;
     mockBehavior = { kind: 'model_not_loaded' };
     const form = await createImageForm('Tomato', VALID_PNG);
     const res = await fetch(`${appBaseUrl}/api/disease/analyze`, {
@@ -386,8 +416,56 @@ describe('Khetrakshak AI ML Disease Pipeline Integration', () => {
       body: form,
     });
     assert.equal(res.status, 503);
+    assert.equal(predictAttemptsSeen, 1);
     const body = (await res.json()) as { code: string };
     assert.equal(body.code, 'MODEL_NOT_LOADED');
+  });
+
+  it('retries once on transient HTTP 502 and succeeds on second attempt', async () => {
+    env.mlInferenceUrl = mockMlUrl;
+    env.mlInferenceTimeoutMs = 5000;
+    predictAttemptsSeen = 0;
+    mockBehavior = {
+      kind: 'transient_502',
+      failuresBeforeSuccess: 1,
+      crop: 'Potato',
+      prediction: 'Early Blight (Alternaria solani)',
+      confidence: 0.9,
+    };
+    const form = await createImageForm('Potato', VALID_PNG, 'potato.png');
+    const res = await fetch(`${appBaseUrl}/api/disease/analyze`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${userAToken}` },
+      body: form,
+    });
+    assert.equal(res.status, 201);
+    assert.equal(predictAttemptsSeen, 2);
+    const body = (await res.json()) as { report: { result: { prediction: string } } };
+    assert.equal(body.report.result.prediction, 'Early Blight (Alternaria solani)');
+  });
+
+  it('returns HTTP 502 with exact message after retry is exhausted on persistent 502', async () => {
+    env.mlInferenceUrl = mockMlUrl;
+    env.mlInferenceTimeoutMs = 5000;
+    predictAttemptsSeen = 0;
+    mockBehavior = {
+      kind: 'transient_502',
+      failuresBeforeSuccess: 5,
+      crop: 'Apple',
+      prediction: 'Apple Scab',
+      confidence: 0.9,
+    };
+    const form = await createImageForm('Apple', VALID_PNG, 'apple.png');
+    const res = await fetch(`${appBaseUrl}/api/disease/analyze`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${userAToken}` },
+      body: form,
+    });
+    assert.equal(res.status, 502);
+    assert.equal(predictAttemptsSeen, 2);
+    const body = (await res.json()) as { code: string; error: string };
+    assert.equal(body.code, 'ML_UPSTREAM_ERROR');
+    assert.equal(body.error, 'ML inference service returned HTTP 502.');
   });
 
   it('handles valid Tomato, Potato, and Apple scans and forwards Bearer token', async () => {

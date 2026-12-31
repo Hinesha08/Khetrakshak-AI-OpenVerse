@@ -8,6 +8,7 @@ from contextlib import asynccontextmanager
 from typing import Optional
 
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile, status
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
@@ -151,9 +152,10 @@ def create_app() -> FastAPI:
             )
 
         try:
-            batch, _mime = decode_and_preprocess(
+            batch, _mime = await run_in_threadpool(
+                decode_and_preprocess,
                 image_bytes,
-                target_size=registry.image_size,
+                registry.image_size,
                 apply_mobilenetv2_scaling=registry.apply_external_scaling,
             )
         except InvalidImageError as exc:
@@ -180,7 +182,7 @@ def create_app() -> FastAPI:
             )
 
         try:
-            probabilities = registry.predict_probabilities(batch)
+            probabilities = await run_in_threadpool(registry.predict_probabilities, batch)
         except ModelNotLoadedError as exc:
             return JSONResponse(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,

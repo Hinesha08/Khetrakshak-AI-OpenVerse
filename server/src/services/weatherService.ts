@@ -7,13 +7,84 @@ import {
   WeatherHourlyPoint,
 } from '../types/index';
 
-interface CacheEntry {
-  data: WeatherForecast;
+interface CacheEntry<T> {
+  data: T;
   expiresAt: number;
+  staleUntil: number;
 }
 
-const forecastCache = new Map<string, CacheEntry>();
-const CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes
+export interface WeatherHistoryResult {
+  latitude: number;
+  longitude: number;
+  timezone: string;
+  daily: Array<{
+    date: string;
+    tempMinC: number | null;
+    tempMaxC: number | null;
+    precipitationSumMm: number | null;
+  }>;
+  source: 'open-meteo';
+  fetchedAt: string;
+}
+
+const FORECAST_CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes fresh
+const FORECAST_STALE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours stale-if-error
+const HISTORY_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours fresh
+const HISTORY_STALE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours stale-if-error
+const DEFAULT_RATE_LIMIT_COOLDOWN_MS = 2 * 60 * 1000; // 2 minutes
+const MIN_RATE_LIMIT_COOLDOWN_MS = 30 * 1000; // 30 seconds
+const MAX_RATE_LIMIT_COOLDOWN_MS = 15 * 60 * 1000; // 15 minutes
+const MAX_CACHE_ENTRIES = 200;
+
+const forecastCache = new Map<string, CacheEntry<WeatherForecast>>();
+const inFlightForecasts = new Map<string, Promise<WeatherForecast>>();
+let forecastCooldownUntil = 0;
+
+const historyCache = new Map<string, CacheEntry<WeatherHistoryResult>>();
+const inFlightHistory = new Map<string, Promise<WeatherHistoryResult>>();
+let historyCooldownUntil = 0;
+
+function setBoundedCache<T>(
+  map: Map<string, CacheEntry<T>>,
+  key: string,
+  entry: CacheEntry<T>
+): void {
+  if (map.has(key)) {
+    map.delete(key);
+  } else if (map.size >= MAX_CACHE_ENTRIES) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey !== undefined) {
+      map.delete(oldestKey);
+    }
+  }
+  map.set(key, entry);
+}
+
+function parseRetryAfterMs(headerValue: string | null): number {
+  if (!headerValue) return DEFAULT_RATE_LIMIT_COOLDOWN_MS;
+  const trimmed = headerValue.trim();
+  const seconds = Number(trimmed);
+  if (Number.isFinite(seconds) && seconds >= 0) {
+    return Math.min(MAX_RATE_LIMIT_COOLDOWN_MS, Math.max(MIN_RATE_LIMIT_COOLDOWN_MS, seconds * 1000));
+  }
+  const dateMs = Date.parse(trimmed);
+  if (Number.isFinite(dateMs)) {
+    const delta = dateMs - Date.now();
+    if (delta > 0) {
+      return Math.min(MAX_RATE_LIMIT_COOLDOWN_MS, Math.max(MIN_RATE_LIMIT_COOLDOWN_MS, delta));
+    }
+  }
+  return DEFAULT_RATE_LIMIT_COOLDOWN_MS;
+}
+
+export function clearWeatherCachesForTests(): void {
+  forecastCache.clear();
+  inFlightForecasts.clear();
+  forecastCooldownUntil = 0;
+  historyCache.clear();
+  inFlightHistory.clear();
+  historyCooldownUntil = 0;
+}
 
 function cacheKey(lat: number, lon: number, timezone: string): string {
   return `${lat.toFixed(2)},${lon.toFixed(2)}:${timezone}`;
@@ -96,9 +167,23 @@ export async function fetchWeatherForecast(
   }
 
   const key = cacheKey(lat, lon, timezone);
+  const now = Date.now();
   const cached = forecastCache.get(key);
-  if (cached && Date.now() < cached.expiresAt) {
+  if (cached && now < cached.expiresAt) {
     return { ...cached.data, cached: true };
+  }
+
+  const usableStale = cached && now < cached.staleUntil ? cached.data : null;
+  if (now < forecastCooldownUntil) {
+    if (usableStale) {
+      return { ...usableStale, cached: true };
+    }
+    throw new Error('WEATHER_UPSTREAM_ERROR: Open-Meteo returned HTTP 429');
+  }
+
+  const existingInFlight = inFlightForecasts.get(key);
+  if (existingInFlight) {
+    return existingInFlight;
   }
 
   const url = new URL(`${env.openMeteoBaseUrl}/forecast`);
@@ -151,93 +236,126 @@ export async function fetchWeatherForecast(
     ].join(',')
   );
 
-  const response = await fetch(url.toString(), {
-    signal: AbortSignal.timeout(10000),
-    headers: { Accept: 'application/json' },
-  });
+  const fetchPromise = (async (): Promise<WeatherForecast> => {
+    try {
+      const response = await fetch(url.toString(), {
+        signal: AbortSignal.timeout(10000),
+        headers: {
+          Accept: 'application/json',
+          'User-Agent': 'KhetrakshakAI/1.0',
+        },
+      });
 
-  if (!response.ok) {
-    throw new Error(`WEATHER_UPSTREAM_ERROR: Open-Meteo returned HTTP ${response.status}`);
-  }
+      if (!response.ok) {
+        if (response.status === 429) {
+          const cooldownMs = parseRetryAfterMs(response.headers.get('retry-after'));
+          forecastCooldownUntil = Math.max(forecastCooldownUntil, Date.now() + cooldownMs);
+          console.warn(`[Weather] Open-Meteo returned HTTP 429; cooling down for ${Math.round(cooldownMs / 1000)}s.`);
+        }
+        if (usableStale && (response.status === 429 || response.status >= 500)) {
+          console.warn(`[Weather] Serving stale cached forecast after HTTP ${response.status}.`);
+          return { ...usableStale, cached: true };
+        }
+        throw new Error(`WEATHER_UPSTREAM_ERROR: Open-Meteo returned HTTP ${response.status}`);
+      }
 
-  const json = (await response.json()) as Record<string, any>;
-  if (!json || !json.current || !json.hourly || !json.daily) {
-    throw new Error('WEATHER_INVALID_PAYLOAD: Open-Meteo returned incomplete forecast data.');
-  }
+      const json = (await response.json()) as Record<string, any>;
+      if (!json || !json.current || !json.hourly || !json.daily) {
+        throw new Error('WEATHER_INVALID_PAYLOAD: Open-Meteo returned incomplete forecast data.');
+      }
 
-  const fetchedAt = new Date().toISOString();
-  const hourlyTimes: string[] = Array.isArray(json.hourly.time) ? json.hourly.time : [];
-  const hourly: WeatherHourlyPoint[] = hourlyTimes.map((time, idx) => ({
-    time,
-    temperatureC: asNullableNumber(json.hourly.temperature_2m?.[idx]),
-    relativeHumidityPct: asNullableNumber(json.hourly.relative_humidity_2m?.[idx]),
-    dewPointC: asNullableNumber(json.hourly.dew_point_2m?.[idx]),
-    precipitationMm: asNullableNumber(json.hourly.precipitation?.[idx]),
-    precipitationProbabilityPct: asNullableNumber(json.hourly.precipitation_probability?.[idx]),
-    windSpeedKmh: asNullableNumber(json.hourly.wind_speed_10m?.[idx]),
-    cloudCoverPct: asNullableNumber(json.hourly.cloud_cover?.[idx]),
-    soilTemperature0cmC: asNullableNumber(json.hourly.soil_temperature_0cm?.[idx]),
-    soilTemperature6cmC: asNullableNumber(json.hourly.soil_temperature_6cm?.[idx]),
-    weatherCode: asNullableNumber(json.hourly.weather_code?.[idx]),
-  }));
+      const fetchedAt = new Date().toISOString();
+      const hourlyTimes: string[] = Array.isArray(json.hourly.time) ? json.hourly.time : [];
+      const hourly: WeatherHourlyPoint[] = hourlyTimes.map((time, idx) => ({
+        time,
+        temperatureC: asNullableNumber(json.hourly.temperature_2m?.[idx]),
+        relativeHumidityPct: asNullableNumber(json.hourly.relative_humidity_2m?.[idx]),
+        dewPointC: asNullableNumber(json.hourly.dew_point_2m?.[idx]),
+        precipitationMm: asNullableNumber(json.hourly.precipitation?.[idx]),
+        precipitationProbabilityPct: asNullableNumber(json.hourly.precipitation_probability?.[idx]),
+        windSpeedKmh: asNullableNumber(json.hourly.wind_speed_10m?.[idx]),
+        cloudCoverPct: asNullableNumber(json.hourly.cloud_cover?.[idx]),
+        soilTemperature0cmC: asNullableNumber(json.hourly.soil_temperature_0cm?.[idx]),
+        soilTemperature6cmC: asNullableNumber(json.hourly.soil_temperature_6cm?.[idx]),
+        weatherCode: asNullableNumber(json.hourly.weather_code?.[idx]),
+      }));
 
-  const currentObserved = asNullableString(json.current.time) || fetchedAt;
-  const matchingSoilIdx = Math.max(
-    0,
-    hourly.findIndex((h) => h.time.slice(0, 13) === currentObserved.slice(0, 13))
-  );
+      const currentObserved = asNullableString(json.current.time) || fetchedAt;
+      const matchingSoilIdx = Math.max(
+        0,
+        hourly.findIndex((h) => h.time.slice(0, 13) === currentObserved.slice(0, 13))
+      );
 
-  const current: WeatherCurrent = {
-    latitude: asNullableNumber(json.latitude) ?? lat,
-    longitude: asNullableNumber(json.longitude) ?? lon,
-    timezone: asNullableString(json.timezone) || timezone,
-    observedAt: currentObserved,
-    temperatureC: asNullableNumber(json.current.temperature_2m),
-    apparentTemperatureC: asNullableNumber(json.current.apparent_temperature),
-    relativeHumidityPct: asNullableNumber(json.current.relative_humidity_2m),
-    dewPointC: asNullableNumber(json.current.dew_point_2m),
-    precipitationMm: asNullableNumber(json.current.precipitation),
-    rainMm: asNullableNumber(json.current.rain),
-    cloudCoverPct: asNullableNumber(json.current.cloud_cover),
-    windSpeedKmh: asNullableNumber(json.current.wind_speed_10m),
-    windDirectionDeg: asNullableNumber(json.current.wind_direction_10m),
-    weatherCode: asNullableNumber(json.current.weather_code),
-    soilTemperature0cmC: hourly[matchingSoilIdx]?.soilTemperature0cmC ?? null,
-    soilTemperature6cmC: hourly[matchingSoilIdx]?.soilTemperature6cmC ?? null,
-    isDay: json.current.is_day === 1,
-    source: 'open-meteo',
-    fetchedAt,
-  };
+      const current: WeatherCurrent = {
+        latitude: asNullableNumber(json.latitude) ?? lat,
+        longitude: asNullableNumber(json.longitude) ?? lon,
+        timezone: asNullableString(json.timezone) || timezone,
+        observedAt: currentObserved,
+        temperatureC: asNullableNumber(json.current.temperature_2m),
+        apparentTemperatureC: asNullableNumber(json.current.apparent_temperature),
+        relativeHumidityPct: asNullableNumber(json.current.relative_humidity_2m),
+        dewPointC: asNullableNumber(json.current.dew_point_2m),
+        precipitationMm: asNullableNumber(json.current.precipitation),
+        rainMm: asNullableNumber(json.current.rain),
+        cloudCoverPct: asNullableNumber(json.current.cloud_cover),
+        windSpeedKmh: asNullableNumber(json.current.wind_speed_10m),
+        windDirectionDeg: asNullableNumber(json.current.wind_direction_10m),
+        weatherCode: asNullableNumber(json.current.weather_code),
+        soilTemperature0cmC: hourly[matchingSoilIdx]?.soilTemperature0cmC ?? null,
+        soilTemperature6cmC: hourly[matchingSoilIdx]?.soilTemperature6cmC ?? null,
+        isDay: json.current.is_day === 1,
+        source: 'open-meteo',
+        fetchedAt,
+      };
 
-  const dailyTimes: string[] = Array.isArray(json.daily.time) ? json.daily.time : [];
-  const daily: WeatherDailyPoint[] = dailyTimes.map((date, idx) => ({
-    date,
-    tempMinC: asNullableNumber(json.daily.temperature_2m_min?.[idx]),
-    tempMaxC: asNullableNumber(json.daily.temperature_2m_max?.[idx]),
-    precipitationSumMm: asNullableNumber(json.daily.precipitation_sum?.[idx]),
-    precipitationProbabilityMaxPct: asNullableNumber(json.daily.precipitation_probability_max?.[idx]),
-    windSpeedMaxKmh: asNullableNumber(json.daily.wind_speed_10m_max?.[idx]),
-    weatherCode: asNullableNumber(json.daily.weather_code?.[idx]),
-    sunrise: asNullableString(json.daily.sunrise?.[idx]),
-    sunset: asNullableString(json.daily.sunset?.[idx]),
-  }));
+      const dailyTimes: string[] = Array.isArray(json.daily.time) ? json.daily.time : [];
+      const daily: WeatherDailyPoint[] = dailyTimes.map((date, idx) => ({
+        date,
+        tempMinC: asNullableNumber(json.daily.temperature_2m_min?.[idx]),
+        tempMaxC: asNullableNumber(json.daily.temperature_2m_max?.[idx]),
+        precipitationSumMm: asNullableNumber(json.daily.precipitation_sum?.[idx]),
+        precipitationProbabilityMaxPct: asNullableNumber(json.daily.precipitation_probability_max?.[idx]),
+        windSpeedMaxKmh: asNullableNumber(json.daily.wind_speed_10m_max?.[idx]),
+        weatherCode: asNullableNumber(json.daily.weather_code?.[idx]),
+        sunrise: asNullableString(json.daily.sunrise?.[idx]),
+        sunset: asNullableString(json.daily.sunset?.[idx]),
+      }));
 
-  const alerts = deriveAlertsFromForecast(hourly, daily);
-  const result: WeatherForecast = {
-    latitude: current.latitude,
-    longitude: current.longitude,
-    timezone: current.timezone,
-    current,
-    hourly,
-    daily,
-    alerts,
-    source: 'open-meteo',
-    fetchedAt,
-    cached: false,
-  };
+      const alerts = deriveAlertsFromForecast(hourly, daily);
+      const result: WeatherForecast = {
+        latitude: current.latitude,
+        longitude: current.longitude,
+        timezone: current.timezone,
+        current,
+        hourly,
+        daily,
+        alerts,
+        source: 'open-meteo',
+        fetchedAt,
+        cached: false,
+      };
 
-  forecastCache.set(key, { data: result, expiresAt: Date.now() + CACHE_TTL_MS });
-  return result;
+      const storedAt = Date.now();
+      setBoundedCache(forecastCache, key, {
+        data: result,
+        expiresAt: storedAt + FORECAST_CACHE_TTL_MS,
+        staleUntil: storedAt + FORECAST_STALE_TTL_MS,
+      });
+      return result;
+    } catch (err) {
+      if (usableStale && !(err instanceof Error && err.message.startsWith('WEATHER_INVALID_PAYLOAD'))) {
+        const msg = err instanceof Error ? err.message : 'Upstream error';
+        console.warn(`[Weather] Serving stale cached forecast after fetch error: ${msg}`);
+        return { ...usableStale, cached: true };
+      }
+      throw err;
+    } finally {
+      inFlightForecasts.delete(key);
+    }
+  })();
+
+  inFlightForecasts.set(key, fetchPromise);
+  return fetchPromise;
 }
 
 export async function fetchWeatherHistory(
@@ -245,20 +363,28 @@ export async function fetchWeatherHistory(
   lon: number,
   days = 7,
   timezone = 'Asia/Kolkata'
-): Promise<{
-  latitude: number;
-  longitude: number;
-  timezone: string;
-  daily: Array<{
-    date: string;
-    tempMinC: number | null;
-    tempMaxC: number | null;
-    precipitationSumMm: number | null;
-  }>;
-  source: 'open-meteo';
-  fetchedAt: string;
-}> {
+): Promise<WeatherHistoryResult> {
   const safeDays = Math.min(30, Math.max(1, Math.floor(days)));
+  const key = `${cacheKey(lat, lon, timezone)}:${safeDays}`;
+  const now = Date.now();
+  const cached = historyCache.get(key);
+  if (cached && now < cached.expiresAt) {
+    return cached.data;
+  }
+
+  const usableStale = cached && now < cached.staleUntil ? cached.data : null;
+  if (now < historyCooldownUntil) {
+    if (usableStale) {
+      return usableStale;
+    }
+    throw new Error('WEATHER_HISTORY_ERROR: Open-Meteo Archive returned HTTP 429');
+  }
+
+  const existingInFlight = inFlightHistory.get(key);
+  if (existingInFlight) {
+    return existingInFlight;
+  }
+
   const end = new Date();
   end.setDate(end.getDate() - 1);
   const start = new Date(end);
@@ -273,26 +399,63 @@ export async function fetchWeatherHistory(
   url.searchParams.set('timezone', timezone);
   url.searchParams.set('daily', 'temperature_2m_max,temperature_2m_min,precipitation_sum');
 
-  const response = await fetch(url.toString(), {
-    signal: AbortSignal.timeout(10000),
-    headers: { Accept: 'application/json' },
-  });
-  if (!response.ok) {
-    throw new Error(`WEATHER_HISTORY_ERROR: Open-Meteo Archive returned HTTP ${response.status}`);
-  }
-  const json = (await response.json()) as Record<string, any>;
-  const times: string[] = Array.isArray(json.daily?.time) ? json.daily.time : [];
-  return {
-    latitude: asNullableNumber(json.latitude) ?? lat,
-    longitude: asNullableNumber(json.longitude) ?? lon,
-    timezone: asNullableString(json.timezone) || timezone,
-    daily: times.map((date, idx) => ({
-      date,
-      tempMinC: asNullableNumber(json.daily?.temperature_2m_min?.[idx]),
-      tempMaxC: asNullableNumber(json.daily?.temperature_2m_max?.[idx]),
-      precipitationSumMm: asNullableNumber(json.daily?.precipitation_sum?.[idx]),
-    })),
-    source: 'open-meteo',
-    fetchedAt: new Date().toISOString(),
-  };
+  const fetchPromise = (async (): Promise<WeatherHistoryResult> => {
+    try {
+      const response = await fetch(url.toString(), {
+        signal: AbortSignal.timeout(10000),
+        headers: {
+          Accept: 'application/json',
+          'User-Agent': 'KhetrakshakAI/1.0',
+        },
+      });
+      if (!response.ok) {
+        if (response.status === 429) {
+          const cooldownMs = parseRetryAfterMs(response.headers.get('retry-after'));
+          historyCooldownUntil = Math.max(historyCooldownUntil, Date.now() + cooldownMs);
+          console.warn(
+            `[Weather] Open-Meteo Archive returned HTTP 429; cooling down for ${Math.round(cooldownMs / 1000)}s.`
+          );
+        }
+        if (usableStale && (response.status === 429 || response.status >= 500)) {
+          console.warn(`[Weather] Serving stale cached history after HTTP ${response.status}.`);
+          return usableStale;
+        }
+        throw new Error(`WEATHER_HISTORY_ERROR: Open-Meteo Archive returned HTTP ${response.status}`);
+      }
+      const json = (await response.json()) as Record<string, any>;
+      const times: string[] = Array.isArray(json.daily?.time) ? json.daily.time : [];
+      const result: WeatherHistoryResult = {
+        latitude: asNullableNumber(json.latitude) ?? lat,
+        longitude: asNullableNumber(json.longitude) ?? lon,
+        timezone: asNullableString(json.timezone) || timezone,
+        daily: times.map((date, idx) => ({
+          date,
+          tempMinC: asNullableNumber(json.daily?.temperature_2m_min?.[idx]),
+          tempMaxC: asNullableNumber(json.daily?.temperature_2m_max?.[idx]),
+          precipitationSumMm: asNullableNumber(json.daily?.precipitation_sum?.[idx]),
+        })),
+        source: 'open-meteo',
+        fetchedAt: new Date().toISOString(),
+      };
+      const storedAt = Date.now();
+      setBoundedCache(historyCache, key, {
+        data: result,
+        expiresAt: storedAt + HISTORY_CACHE_TTL_MS,
+        staleUntil: storedAt + HISTORY_STALE_TTL_MS,
+      });
+      return result;
+    } catch (err) {
+      if (usableStale) {
+        const msg = err instanceof Error ? err.message : 'Upstream error';
+        console.warn(`[Weather] Serving stale cached history after fetch error: ${msg}`);
+        return usableStale;
+      }
+      throw err;
+    } finally {
+      inFlightHistory.delete(key);
+    }
+  })();
+
+  inFlightHistory.set(key, fetchPromise);
+  return fetchPromise;
 }

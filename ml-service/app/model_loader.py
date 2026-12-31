@@ -28,6 +28,17 @@ from app.knowledge_base import parse_label_parts
 logger = logging.getLogger("khetrakshak.ml.loader")
 
 
+def _get_rss_mb() -> float | None:
+    """Return process peak/current RSS memory in MB when available (POSIX/Linux)."""
+    try:
+        import resource
+
+        rss_kb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        return round(rss_kb / 1024.0, 1)
+    except Exception:
+        return None
+
+
 class ModelNotLoadedError(RuntimeError):
     """Raised when inference is requested before a real trained model is loaded."""
 
@@ -140,6 +151,7 @@ class ModelRegistry:
         self._image_size: int = settings.image_size
         self._has_builtin_preprocessing: bool = False
         self._load_error: str | None = None
+        self._first_inference_logged: bool = False
 
     @property
     def is_ready(self) -> bool:
@@ -243,12 +255,13 @@ class ModelRegistry:
                 )
                 self._load_error = None
                 logger.info(
-                    "Loaded model version=%s classes=%d image_size=%d builtin_preprocessing=%s external_scaling=%s",
+                    "Loaded model version=%s classes=%d image_size=%d builtin_preprocessing=%s external_scaling=%s max_rss_mb=%s",
                     self._model_version,
                     len(self._class_labels),
                     self._image_size,
                     self._has_builtin_preprocessing,
                     self.apply_external_scaling,
+                    _get_rss_mb(),
                 )
                 return True
             except Exception as exc:
@@ -260,12 +273,26 @@ class ModelRegistry:
                 return False
 
     def predict_probabilities(self, batch: np.ndarray) -> np.ndarray:
-        if not self.is_ready:
-            raise ModelNotLoadedError(
-                self._load_error or "Trained disease classification model is not loaded yet."
-            )
-        raw = self._model.predict(batch, verbose=0)
-        probs = np.asarray(raw[0], dtype=np.float32)
+        with self._lock:
+            if not self.is_ready:
+                raise ModelNotLoadedError(
+                    self._load_error or "Trained disease classification model is not loaded yet."
+                )
+            # Call the Keras model directly with training=False to avoid model.predict()
+            # tf.data wrapper overhead and reduce peak CPU/RAM spikes; fall back to
+            # .predict() for non-callable test stubs.
+            if callable(self._model):
+                raw = self._model(batch, training=False)
+                if hasattr(raw, "numpy"):
+                    raw = raw.numpy()
+            else:
+                raw = self._model.predict(batch, verbose=0)
+
+            if not self._first_inference_logged:
+                self._first_inference_logged = True
+                logger.info("First inference completed max_rss_mb=%s", _get_rss_mb())
+
+            probs = np.asarray(raw[0], dtype=np.float32)
 
         if probs.ndim != 1 or len(probs) != len(self._class_labels):
             raise RuntimeError("Model output shape does not match registered class labels.")

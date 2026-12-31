@@ -6,6 +6,19 @@ import { mlHealthSchema, mlResponseSchema, SUPPORTED_ML_CROPS } from '../validat
 export const UNCERTAINTY_MESSAGE =
   'Unable to reliably identify this crop condition. Please upload a clearer image or consult a qualified agricultural expert.';
 
+const MAX_INFERENCE_ATTEMPTS = 2; // 1 initial attempt + 1 bounded retry for transient gateway errors
+const RETRY_BACKOFF_MS = 1200;
+const MIN_RETRY_BUDGET_MS = RETRY_BACKOFF_MS + 1000;
+const HEALTH_TIMEOUT_CEILING_MS = 15000;
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isTransientGatewayStatus(status: number): boolean {
+  return status === 502 || status === 503 || status === 504;
+}
+
 export type MlErrorCode =
   | 'ML_SERVICE_NOT_CONFIGURED'
   | 'ML_INVALID_URL'
@@ -63,9 +76,10 @@ export async function checkMlServiceHealth(): Promise<MlServiceHealthSummary> {
     const res = await fetch(targetUrl.toString(), {
       method: 'GET',
       headers,
-      signal: AbortSignal.timeout(Math.min(env.mlInferenceTimeoutMs, 6000)),
+      signal: AbortSignal.timeout(Math.min(env.mlInferenceTimeoutMs, HEALTH_TIMEOUT_CEILING_MS)),
     });
     if (!res.ok) {
+      console.warn(`[ML] Health check returned HTTP ${res.status} from ${targetUrl.host}.`);
       return {
         configured: true,
         reachable: false,
@@ -113,7 +127,9 @@ export async function checkMlServiceHealth(): Promise<MlServiceHealthSummary> {
           ? 'Trained ML model is loaded and ready.'
           : 'ML service is running, but trained model weights are not loaded yet.'),
     };
-  } catch {
+  } catch (err) {
+    const errName = err instanceof Error ? err.name : 'UnknownError';
+    console.warn(`[ML] Health check failed (${errName}) for ${targetUrl.host}.`);
     return {
       configured: true,
       reachable: false,
@@ -150,44 +166,74 @@ export async function runDiseaseInference(params: {
     );
   }
 
-  const form = new FormData();
-  const blob = new Blob([new Uint8Array(params.imageBuffer)], { type: params.mimeType });
-  form.append('file', blob, params.filename);
-  form.append('crop', params.crop);
-  form.append('crop_hint', params.crop);
-
   const headers: Record<string, string> = {};
   if (env.mlInferenceApiKey) {
     headers.Authorization = `Bearer ${env.mlInferenceApiKey}`;
   }
 
-  let response: Response;
-  try {
-    response = await fetch(targetUrl.toString(), {
-      method: 'POST',
-      headers,
-      body: form,
-      signal: AbortSignal.timeout(env.mlInferenceTimeoutMs),
-    });
-  } catch (err) {
-    if (
-      err instanceof Error &&
-      (err.name === 'TimeoutError' || err.name === 'AbortError' || /timeout|aborted/i.test(err.message))
-    ) {
+  const deadline = Date.now() + env.mlInferenceTimeoutMs;
+  let response: Response | null = null;
+
+  for (let attempt = 1; attempt <= MAX_INFERENCE_ATTEMPTS; attempt++) {
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) {
       throw new MlServiceError(
         'ML_TIMEOUT',
         'The ML inference service timed out before returning a prediction. Please try again with a smaller or clearer image.',
         504
       );
     }
-    throw new MlServiceError(
-      'ML_UPSTREAM_ERROR',
-      'Unable to reach the ML inference service right now. Please try again later.',
-      502
-    );
-  }
 
-  if (!response.ok) {
+    const form = new FormData();
+    const blob = new Blob([new Uint8Array(params.imageBuffer)], { type: params.mimeType });
+    form.append('file', blob, params.filename);
+    form.append('crop', params.crop);
+    form.append('crop_hint', params.crop);
+
+    const attemptStart = Date.now();
+    try {
+      response = await fetch(targetUrl.toString(), {
+        method: 'POST',
+        headers,
+        body: form,
+        signal: AbortSignal.timeout(remainingMs),
+      });
+    } catch (err) {
+      const elapsedMs = Date.now() - attemptStart;
+      if (
+        err instanceof Error &&
+        (err.name === 'TimeoutError' || err.name === 'AbortError' || /timeout|aborted/i.test(err.message))
+      ) {
+        console.warn(
+          `[ML] Predict timeout on attempt ${attempt}/${MAX_INFERENCE_ATTEMPTS} host=${targetUrl.host} elapsedMs=${elapsedMs}.`
+        );
+        throw new MlServiceError(
+          'ML_TIMEOUT',
+          'The ML inference service timed out before returning a prediction. Please try again with a smaller or clearer image.',
+          504
+        );
+      }
+
+      const errName = err instanceof Error ? err.name : 'UnknownError';
+      console.warn(
+        `[ML] Predict network error (${errName}) on attempt ${attempt}/${MAX_INFERENCE_ATTEMPTS} host=${targetUrl.host} elapsedMs=${elapsedMs}.`
+      );
+      if (attempt < MAX_INFERENCE_ATTEMPTS && deadline - Date.now() > MIN_RETRY_BUDGET_MS) {
+        await sleep(RETRY_BACKOFF_MS);
+        continue;
+      }
+      throw new MlServiceError(
+        'ML_UPSTREAM_ERROR',
+        'Unable to reach the ML inference service right now. Please try again later.',
+        502
+      );
+    }
+
+    if (response.ok) {
+      break;
+    }
+
+    const elapsedMs = Date.now() - attemptStart;
     let upstreamCode: string | undefined;
     let upstreamError: string | undefined;
     try {
@@ -197,6 +243,10 @@ export async function runDiseaseInference(params: {
     } catch {
       // ignore non-JSON upstream error body
     }
+
+    console.warn(
+      `[ML] Predict HTTP ${response.status} on attempt ${attempt}/${MAX_INFERENCE_ATTEMPTS} host=${targetUrl.host} code=${upstreamCode || 'none'} elapsedMs=${elapsedMs}.`
+    );
 
     if (response.status === 503 && upstreamCode === 'MODEL_NOT_LOADED') {
       throw new MlServiceError(
@@ -214,9 +264,26 @@ export async function runDiseaseInference(params: {
       );
     }
 
+    if (
+      isTransientGatewayStatus(response.status) &&
+      attempt < MAX_INFERENCE_ATTEMPTS &&
+      deadline - Date.now() > MIN_RETRY_BUDGET_MS
+    ) {
+      await sleep(RETRY_BACKOFF_MS);
+      continue;
+    }
+
     throw new MlServiceError(
       'ML_UPSTREAM_ERROR',
       `ML inference service returned HTTP ${response.status}.`,
+      502
+    );
+  }
+
+  if (!response) {
+    throw new MlServiceError(
+      'ML_UPSTREAM_ERROR',
+      'Unable to reach the ML inference service right now. Please try again later.',
       502
     );
   }
