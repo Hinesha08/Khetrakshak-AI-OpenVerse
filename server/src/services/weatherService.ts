@@ -1,3 +1,5 @@
+import fs from 'fs';
+import path from 'path';
 import { env } from '../config/env';
 import {
   DerivedWeatherAlert,
@@ -31,18 +33,87 @@ const FORECAST_CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes fresh
 const FORECAST_STALE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours stale-if-error
 const HISTORY_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours fresh
 const HISTORY_STALE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours stale-if-error
-const DEFAULT_RATE_LIMIT_COOLDOWN_MS = 2 * 60 * 1000; // 2 minutes
+const DEFAULT_RATE_LIMIT_COOLDOWN_MS = 2 * 60 * 1000; // 2 minutes base
 const MIN_RATE_LIMIT_COOLDOWN_MS = 30 * 1000; // 30 seconds
 const MAX_RATE_LIMIT_COOLDOWN_MS = 15 * 60 * 1000; // 15 minutes
 const MAX_CACHE_ENTRIES = 200;
 
+const WEATHER_DATA_DIR = path.resolve(process.cwd(), 'server', 'data');
+const WEATHER_CACHE_PATH = path.resolve(WEATHER_DATA_DIR, 'weather-cache.json');
+
 const forecastCache = new Map<string, CacheEntry<WeatherForecast>>();
 const inFlightForecasts = new Map<string, Promise<WeatherForecast>>();
 let forecastCooldownUntil = 0;
+let consecutiveForecast429 = 0;
 
 const historyCache = new Map<string, CacheEntry<WeatherHistoryResult>>();
 const inFlightHistory = new Map<string, Promise<WeatherHistoryResult>>();
 let historyCooldownUntil = 0;
+let consecutiveHistory429 = 0;
+
+let diskPersistenceEnabled = true;
+let diskCacheLoaded = false;
+
+function loadDiskCacheOnce(): void {
+  if (diskCacheLoaded || !diskPersistenceEnabled) return;
+  diskCacheLoaded = true;
+  try {
+    if (!fs.existsSync(WEATHER_CACHE_PATH)) return;
+    const raw = JSON.parse(fs.readFileSync(WEATHER_CACHE_PATH, 'utf8')) as {
+      forecasts?: Record<string, CacheEntry<WeatherForecast>>;
+      history?: Record<string, CacheEntry<WeatherHistoryResult>>;
+    };
+    const now = Date.now();
+    if (raw.forecasts && typeof raw.forecasts === 'object') {
+      for (const [k, entry] of Object.entries(raw.forecasts)) {
+        if (entry && entry.data && typeof entry.staleUntil === 'number' && entry.staleUntil > now) {
+          setBoundedCache(forecastCache, k, entry);
+        }
+      }
+    }
+    if (raw.history && typeof raw.history === 'object') {
+      for (const [k, entry] of Object.entries(raw.history)) {
+        if (entry && entry.data && typeof entry.staleUntil === 'number' && entry.staleUntil > now) {
+          setBoundedCache(historyCache, k, entry);
+        }
+      }
+    }
+  } catch {
+    // Ignore corrupted cache file; never fabricate fallback weather data.
+  }
+}
+
+function saveDiskCache(): void {
+  if (!diskPersistenceEnabled) return;
+  try {
+    if (!fs.existsSync(WEATHER_DATA_DIR)) {
+      fs.mkdirSync(WEATHER_DATA_DIR, { recursive: true });
+    }
+    const now = Date.now();
+    const forecasts: Record<string, CacheEntry<WeatherForecast>> = {};
+    for (const [k, v] of forecastCache.entries()) {
+      if (v.staleUntil > now) forecasts[k] = v;
+    }
+    const history: Record<string, CacheEntry<WeatherHistoryResult>> = {};
+    for (const [k, v] of historyCache.entries()) {
+      if (v.staleUntil > now) history[k] = v;
+    }
+    const tmpPath = path.resolve(WEATHER_DATA_DIR, `weather-cache.${Date.now()}.tmp`);
+    if (!tmpPath.startsWith(WEATHER_DATA_DIR + path.sep)) return;
+    fs.writeFileSync(tmpPath, JSON.stringify({ forecasts, history }), 'utf8');
+    fs.renameSync(tmpPath, WEATHER_CACHE_PATH);
+  } catch {
+    // Non-fatal; in-memory cache remains active.
+  }
+}
+
+function computeRateLimitCooldownMs(headerValue: string | null, consecutiveCount: number): number {
+  if (headerValue) {
+    return parseRetryAfterMs(headerValue);
+  }
+  const exponent = Math.max(0, Math.min(3, consecutiveCount - 1));
+  return Math.min(MAX_RATE_LIMIT_COOLDOWN_MS, DEFAULT_RATE_LIMIT_COOLDOWN_MS * (2 ** exponent));
+}
 
 function setBoundedCache<T>(
   map: Map<string, CacheEntry<T>>,
@@ -77,13 +148,19 @@ function parseRetryAfterMs(headerValue: string | null): number {
   return DEFAULT_RATE_LIMIT_COOLDOWN_MS;
 }
 
-export function clearWeatherCachesForTests(): void {
+export function clearWeatherCachesForTests(options?: { disableDiskPersistence?: boolean }): void {
+  if (options?.disableDiskPersistence !== undefined) {
+    diskPersistenceEnabled = !options.disableDiskPersistence;
+  }
+  diskCacheLoaded = true;
   forecastCache.clear();
   inFlightForecasts.clear();
   forecastCooldownUntil = 0;
+  consecutiveForecast429 = 0;
   historyCache.clear();
   inFlightHistory.clear();
   historyCooldownUntil = 0;
+  consecutiveHistory429 = 0;
 }
 
 function cacheKey(lat: number, lon: number, timezone: string): string {
@@ -166,17 +243,23 @@ export async function fetchWeatherForecast(
     throw new Error('INVALID_COORDINATES: Latitude must be between -90 and 90, longitude between -180 and 180.');
   }
 
+  loadDiskCacheOnce();
   const key = cacheKey(lat, lon, timezone);
   const now = Date.now();
   const cached = forecastCache.get(key);
   if (cached && now < cached.expiresAt) {
-    return { ...cached.data, cached: true };
+    return { ...cached.data, cached: true, stale: false, staleReason: null };
   }
 
   const usableStale = cached && now < cached.staleUntil ? cached.data : null;
   if (now < forecastCooldownUntil) {
     if (usableStale) {
-      return { ...usableStale, cached: true };
+      return {
+        ...usableStale,
+        cached: true,
+        stale: true,
+        staleReason: 'Open-Meteo is temporarily rate limited (HTTP 429). Showing last real cached forecast.',
+      };
     }
     throw new Error('WEATHER_UPSTREAM_ERROR: Open-Meteo returned HTTP 429');
   }
@@ -248,16 +331,30 @@ export async function fetchWeatherForecast(
 
       if (!response.ok) {
         if (response.status === 429) {
-          const cooldownMs = parseRetryAfterMs(response.headers.get('retry-after'));
+          consecutiveForecast429 += 1;
+          const retryAfter = response.headers.get('retry-after');
+          const cooldownMs = computeRateLimitCooldownMs(retryAfter, consecutiveForecast429);
           forecastCooldownUntil = Math.max(forecastCooldownUntil, Date.now() + cooldownMs);
-          console.warn(`[Weather] Open-Meteo returned HTTP 429; cooling down for ${Math.round(cooldownMs / 1000)}s.`);
+          console.warn(
+            `[Weather] Open-Meteo returned HTTP 429 (count=${consecutiveForecast429}); cooling down for ${Math.round(cooldownMs / 1000)}s.`
+          );
         }
         if (usableStale && (response.status === 429 || response.status >= 500)) {
           console.warn(`[Weather] Serving stale cached forecast after HTTP ${response.status}.`);
-          return { ...usableStale, cached: true };
+          return {
+            ...usableStale,
+            cached: true,
+            stale: true,
+            staleReason:
+              response.status === 429
+                ? 'Open-Meteo is temporarily rate limited (HTTP 429). Showing last real cached forecast.'
+                : `Open-Meteo returned HTTP ${response.status}. Showing last real cached forecast.`,
+          };
         }
         throw new Error(`WEATHER_UPSTREAM_ERROR: Open-Meteo returned HTTP ${response.status}`);
       }
+
+      consecutiveForecast429 = 0;
 
       const json = (await response.json()) as Record<string, any>;
       if (!json || !json.current || !json.hourly || !json.daily) {
@@ -333,6 +430,8 @@ export async function fetchWeatherForecast(
         source: 'open-meteo',
         fetchedAt,
         cached: false,
+        stale: false,
+        staleReason: null,
       };
 
       const storedAt = Date.now();
@@ -341,12 +440,18 @@ export async function fetchWeatherForecast(
         expiresAt: storedAt + FORECAST_CACHE_TTL_MS,
         staleUntil: storedAt + FORECAST_STALE_TTL_MS,
       });
+      saveDiskCache();
       return result;
     } catch (err) {
       if (usableStale && !(err instanceof Error && err.message.startsWith('WEATHER_INVALID_PAYLOAD'))) {
         const msg = err instanceof Error ? err.message : 'Upstream error';
         console.warn(`[Weather] Serving stale cached forecast after fetch error: ${msg}`);
-        return { ...usableStale, cached: true };
+        return {
+          ...usableStale,
+          cached: true,
+          stale: true,
+          staleReason: 'Live Open-Meteo refresh failed. Showing last real cached forecast.',
+        };
       }
       throw err;
     } finally {
@@ -364,6 +469,7 @@ export async function fetchWeatherHistory(
   days = 7,
   timezone = 'Asia/Kolkata'
 ): Promise<WeatherHistoryResult> {
+  loadDiskCacheOnce();
   const safeDays = Math.min(30, Math.max(1, Math.floor(days)));
   const key = `${cacheKey(lat, lon, timezone)}:${safeDays}`;
   const now = Date.now();
@@ -410,10 +516,12 @@ export async function fetchWeatherHistory(
       });
       if (!response.ok) {
         if (response.status === 429) {
-          const cooldownMs = parseRetryAfterMs(response.headers.get('retry-after'));
+          consecutiveHistory429 += 1;
+          const retryAfter = response.headers.get('retry-after');
+          const cooldownMs = computeRateLimitCooldownMs(retryAfter, consecutiveHistory429);
           historyCooldownUntil = Math.max(historyCooldownUntil, Date.now() + cooldownMs);
           console.warn(
-            `[Weather] Open-Meteo Archive returned HTTP 429; cooling down for ${Math.round(cooldownMs / 1000)}s.`
+            `[Weather] Open-Meteo Archive returned HTTP 429 (count=${consecutiveHistory429}); cooling down for ${Math.round(cooldownMs / 1000)}s.`
           );
         }
         if (usableStale && (response.status === 429 || response.status >= 500)) {
@@ -422,6 +530,7 @@ export async function fetchWeatherHistory(
         }
         throw new Error(`WEATHER_HISTORY_ERROR: Open-Meteo Archive returned HTTP ${response.status}`);
       }
+      consecutiveHistory429 = 0;
       const json = (await response.json()) as Record<string, any>;
       const times: string[] = Array.isArray(json.daily?.time) ? json.daily.time : [];
       const result: WeatherHistoryResult = {
@@ -443,6 +552,7 @@ export async function fetchWeatherHistory(
         expiresAt: storedAt + HISTORY_CACHE_TTL_MS,
         staleUntil: storedAt + HISTORY_STALE_TTL_MS,
       });
+      saveDiskCache();
       return result;
     } catch (err) {
       if (usableStale) {

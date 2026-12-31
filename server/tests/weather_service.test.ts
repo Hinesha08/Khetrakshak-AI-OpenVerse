@@ -3,6 +3,7 @@ import http from 'node:http';
 import { after, before, beforeEach, describe, it } from 'node:test';
 import { env } from '../src/config/env';
 import { clearWeatherCachesForTests, fetchWeatherForecast } from '../src/services/weatherService';
+import { buildNext24hChartData } from '../../src/lib/weatherCache';
 
 function buildOpenMeteoPayload(tempC: number) {
   return {
@@ -93,12 +94,12 @@ before(async () => {
 
 after(async () => {
   env.openMeteoBaseUrl = origOpenMeteoBaseUrl;
-  clearWeatherCachesForTests();
+  clearWeatherCachesForTests({ disableDiskPersistence: true });
   await new Promise<void>((resolve) => mockServer.close(() => resolve()));
 });
 
 beforeEach(() => {
-  clearWeatherCachesForTests();
+  clearWeatherCachesForTests({ disableDiskPersistence: true });
   requestCount = 0;
   responseMode = 'ok';
   responseTempC = 22.5;
@@ -109,11 +110,13 @@ describe('weatherService caching, deduplication, and 429 cooldown', () => {
   it('caches fresh forecast responses and avoids repeat upstream calls', async () => {
     const first = await fetchWeatherForecast(19.9975, 73.7898);
     assert.equal(first.cached, false);
+    assert.equal(first.stale, false);
     assert.equal(first.current.temperatureC, 22.5);
     assert.equal(requestCount, 1);
 
     const second = await fetchWeatherForecast(19.9975, 73.7898);
     assert.equal(second.cached, true);
+    assert.equal(second.stale, false);
     assert.equal(second.current.temperatureC, 22.5);
     assert.equal(requestCount, 1);
   });
@@ -161,18 +164,54 @@ describe('weatherService caching, deduplication, and 429 cooldown', () => {
       // Advance past 30-min fresh TTL but stay within 6-hr stale window
       fakeNow += 31 * 60 * 1000;
       responseMode = '429';
+      retryAfterHeader = null; // Also verify default exponential backoff path
       const fallback = await fetchWeatherForecast(19.9975, 73.7898);
       assert.equal(fallback.cached, true);
+      assert.equal(fallback.stale, true);
+      assert.match(fallback.staleReason || '', /429/);
       assert.equal(fallback.current.temperatureC, 22.5);
       assert.equal(requestCount, 2);
 
       // Subsequent call during cooldown serves stale cache without hitting upstream
       const duringCooldown = await fetchWeatherForecast(19.9975, 73.7898);
       assert.equal(duringCooldown.cached, true);
+      assert.equal(duringCooldown.stale, true);
       assert.equal(duringCooldown.current.temperatureC, 22.5);
       assert.equal(requestCount, 2);
     } finally {
       Date.now = origNow;
     }
+  });
+
+  it('builds Main Field 24h chart data starting from observedAt and handles empty series', async () => {
+    const forecast = await fetchWeatherForecast(19.9975, 73.7898);
+    const hourly = Array.from({ length: 30 }, (_, idx) => ({
+      time: `2026-12-${idx < 24 ? '31' : '01'}T${String(idx % 24).padStart(2, '0')}:00`,
+      temperatureC: 15 + idx * 0.5,
+      relativeHumidityPct: 60,
+      dewPointC: 10 + idx * 0.3,
+      precipitationMm: 0,
+      precipitationProbabilityPct: 0,
+      windSpeedKmh: 8,
+      cloudCoverPct: 10,
+      soilTemperature0cmC: 14,
+      soilTemperature6cmC: 13,
+      weatherCode: 0,
+    }));
+    const shaped = {
+      ...forecast,
+      current: { ...forecast.current, observedAt: '2026-12-31T20:00' },
+      hourly,
+    };
+    const chart = buildNext24hChartData(shaped);
+    assert.equal(chart.hasValidSeries, true);
+    assert.equal(chart.points[0].hour, '20:00');
+    assert.equal(chart.points.length, 10);
+
+    const emptyChart = buildNext24hChartData({
+      ...forecast,
+      hourly: hourly.map((h) => ({ ...h, temperatureC: null, dewPointC: null })),
+    });
+    assert.equal(emptyChart.hasValidSeries, false);
   });
 });

@@ -13,6 +13,7 @@ import {
 } from 'recharts';
 import { useApp } from '../context/AppContext';
 import { apiRequest } from '../lib/api';
+import { fetchForecastCached } from '../lib/weatherCache';
 import { WeatherForecast } from '../types/app';
 import { EmptyState, PageHeader, SkeletonRow } from '../components/ui';
 
@@ -75,14 +76,14 @@ export function WeatherPage() {
     setLoading(true);
     setError(null);
     Promise.all([
-      apiRequest<{ forecast: WeatherForecast }>(`/weather/forecast?lat=${farm.latitude}&lon=${farm.longitude}`),
+      fetchForecastCached(farm.latitude, farm.longitude),
       apiRequest<{ history: { daily: Array<{ date: string; tempMinC: number | null; tempMaxC: number | null; precipitationSumMm: number | null }> } }>(
         `/weather/history?lat=${farm.latitude}&lon=${farm.longitude}&days=7`
       ).catch(() => null),
     ])
-      .then(([fRes, hRes]) => {
+      .then(([nextForecast, hRes]) => {
         if (!cancelled) {
-          setForecast(fRes.forecast);
+          setForecast(nextForecast);
           if (hRes?.history?.daily) setHistory(hRes.history.daily);
         }
       })
@@ -202,32 +203,33 @@ export function WeatherPage() {
           )}
 
           {/* 48h Temp & Dew Point Chart */}
-          <div className="bg-white border border-[#E2E3D9] rounded-xl p-6">
+          <div className="bg-white border border-[#E2E3D9] rounded-xl p-6 min-w-0">
             <div className="mb-5">
               <h2 className="font-display text-xl font-semibold text-[#101C18]">48-Hour Temperature, Dew Point &amp; Soil Trend</h2>
               <p className="text-xs text-[#56665C] mt-0.5 font-mono tabular-nums">
-                Forecast · {forecast.latitude.toFixed(4)}°N, {forecast.longitude.toFixed(4)}°E {forecast.cached ? '(cached)' : ''}
+                Forecast · {forecast.latitude.toFixed(4)}°N, {forecast.longitude.toFixed(4)}°E{' '}
+                {forecast.stale ? '(stale cached)' : forecast.cached ? '(cached)' : ''}
               </p>
             </div>
-            <div className="h-72 w-full">
-              <ResponsiveContainer width="100%" height="100%">
+            <div className="h-72 w-full min-w-0">
+              <ResponsiveContainer width="100%" height={288} minWidth={0}>
                 <ComposedChart data={hourlyData} margin={{ top: 8, right: 12, left: -16, bottom: 0 }}>
                   <XAxis dataKey="short" tick={{ fontSize: 11, fill: '#56665C' }} interval={5} />
                   <YAxis tick={{ fontSize: 11, fill: '#56665C' }} unit="°C" />
                   <Tooltip contentStyle={{ borderRadius: 8, border: '1px solid #E2E3D9', fontSize: 12 }} />
-                  <Area type="monotone" dataKey="temp" name="Air Temp (°C)" stroke="#143D32" fill="#B8E36B" fillOpacity={0.28} strokeWidth={2} />
-                  <Line type="monotone" dataKey="dew" name="Dew Point (°C)" stroke="#245B45" strokeDasharray="4 4" dot={false} strokeWidth={1.5} />
-                  <Line type="monotone" dataKey="soil0" name="Soil 0cm (°C)" stroke="#B45309" dot={false} strokeWidth={1.5} />
+                  <Area type="monotone" dataKey="temp" name="Air Temp (°C)" stroke="#143D32" fill="#B8E36B" fillOpacity={0.28} strokeWidth={2} connectNulls />
+                  <Line type="monotone" dataKey="dew" name="Dew Point (°C)" stroke="#245B45" strokeDasharray="4 4" dot={false} strokeWidth={1.5} connectNulls />
+                  <Line type="monotone" dataKey="soil0" name="Soil 0cm (°C)" stroke="#B45309" dot={false} strokeWidth={1.5} connectNulls />
                 </ComposedChart>
               </ResponsiveContainer>
             </div>
           </div>
 
           {/* Hourly Rain Chart */}
-          <div className="bg-white border border-[#E2E3D9] rounded-xl p-6">
+          <div className="bg-white border border-[#E2E3D9] rounded-xl p-6 min-w-0">
             <h2 className="font-display text-xl font-semibold text-[#101C18] mb-5">48-Hour Precipitation Forecast (mm)</h2>
-            <div className="h-52 w-full">
-              <ResponsiveContainer width="100%" height="100%">
+            <div className="h-52 w-full min-w-0">
+              <ResponsiveContainer width="100%" height={208} minWidth={0}>
                 <BarChart data={hourlyData} margin={{ top: 8, right: 12, left: -16, bottom: 0 }}>
                   <XAxis dataKey="short" tick={{ fontSize: 11, fill: '#56665C' }} interval={5} />
                   <YAxis tick={{ fontSize: 11, fill: '#56665C' }} unit="mm" />

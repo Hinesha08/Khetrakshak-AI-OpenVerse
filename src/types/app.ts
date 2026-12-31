@@ -124,6 +124,8 @@ export interface WeatherForecast {
   source: 'open-meteo';
   fetchedAt: string;
   cached: boolean;
+  stale?: boolean;
+  staleReason?: string | null;
 }
 
 export interface FrostReport {

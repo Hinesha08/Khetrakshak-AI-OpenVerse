@@ -21,7 +21,7 @@ import {
   YAxis,
 } from 'recharts';
 import { useApp } from '../context/AppContext';
-import { apiRequest } from '../lib/api';
+import { buildNext24hChartData, fetchForecastCached } from '../lib/weatherCache';
 import { GROWTH_STAGE_LABELS } from '../lib/i18n';
 import { WeatherForecast } from '../types/app';
 import { EmptyState, PageHeader, RiskIndicator, SkeletonRow } from '../components/ui';
@@ -50,20 +50,22 @@ export function DashboardPage() {
   const [forecast, setForecast] = useState<WeatherForecast | null>(null);
   const [weatherLoading, setWeatherLoading] = useState(false);
   const [weatherError, setWeatherError] = useState<string | null>(null);
+  const [weatherRetryTick, setWeatherRetryTick] = useState(0);
 
   useEffect(() => {
     if (!selectedFarm) {
       setForecast(null);
+      setWeatherError(null);
       return;
     }
     let cancelled = false;
     setWeatherLoading(true);
     setWeatherError(null);
-    apiRequest<{ forecast: WeatherForecast }>(
-      `/weather/forecast?lat=${selectedFarm.latitude}&lon=${selectedFarm.longitude}`
-    )
-      .then((res) => {
-        if (!cancelled) setForecast(res.forecast);
+    fetchForecastCached(selectedFarm.latitude, selectedFarm.longitude, {
+      forceRefresh: weatherRetryTick > 0,
+    })
+      .then((nextForecast) => {
+        if (!cancelled) setForecast(nextForecast);
       })
       .catch((err) => {
         if (!cancelled) setWeatherError(err instanceof Error ? err.message : 'Unable to fetch weather.');
@@ -74,15 +76,9 @@ export function DashboardPage() {
     return () => {
       cancelled = true;
     };
-  }, [selectedFarm?.id, selectedFarm?.latitude, selectedFarm?.longitude]);
+  }, [selectedFarm?.id, selectedFarm?.latitude, selectedFarm?.longitude, weatherRetryTick]);
 
-  const hourlyChart = forecast
-    ? forecast.hourly.slice(0, 24).map((h) => ({
-        hour: h.time.slice(11, 16),
-        temp: h.temperatureC,
-        dew: h.dewPointC,
-      }))
-    : [];
+  const { points: hourlyChart, hasValidSeries } = buildNext24hChartData(forecast);
 
   const openActions = actions.filter((a) => !a.completed).slice(0, 3);
   const recentAlerts = alerts.slice(0, 3);
@@ -164,7 +160,7 @@ export function DashboardPage() {
         <div className="space-y-6">
           {/* Top Row: Live Weather Observation + Forecast Trend & Calculated Frost Risk */}
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
-            <div className="lg:col-span-8 bg-white border border-[#E2E3D9] rounded-xl p-6 flex flex-col justify-between surface-card">
+            <div className="lg:col-span-8 min-w-0 bg-white border border-[#E2E3D9] rounded-xl p-6 flex flex-col justify-between surface-card">
               <div className="flex items-start justify-between gap-4 mb-5">
                 <div>
                   <p className="text-xs text-[#56665C] mb-1">
@@ -189,12 +185,43 @@ export function DashboardPage() {
                   <SkeletonRow className="h-44" />
                 </div>
               ) : weatherError ? (
-                <div className="p-4 text-sm text-[#B91C1C] bg-[#FEF2F2] border border-[#FECACA] rounded-lg flex items-start gap-2.5">
-                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-                  <span>{weatherError}</span>
+                <div className="p-4 text-sm text-[#B45309] bg-[#FFFBEB] border border-[#FDE68A] rounded-lg flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+                  <div className="flex items-start gap-2.5">
+                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                    <div>
+                      <p className="font-semibold text-[#92400E]">
+                        {/429|rate limit/i.test(weatherError)
+                          ? 'Live weather temporarily rate limited'
+                          : 'Weather forecast currently unavailable'}
+                      </p>
+                      <p className="text-xs text-[#92400E]/90 mt-0.5">{weatherError}</p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setWeatherRetryTick((n) => n + 1)}
+                    className="px-3 py-1.5 text-xs font-semibold bg-white border border-[#FDE68A] text-[#92400E] rounded-md hover:border-[#B45309] whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    Retry
+                  </button>
                 </div>
               ) : forecast ? (
                 <>
+                  {forecast.stale && (
+                    <div className="mb-4 px-3 py-2 text-xs text-[#92400E] bg-[#FFFBEB] border border-[#FDE68A] rounded-lg flex items-center justify-between gap-2">
+                      <span>
+                        Showing stale cached weather from {forecast.fetchedAt.slice(0, 16).replace('T', ' ')} UTC.{' '}
+                        {forecast.staleReason || 'Live refresh temporarily unavailable.'}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setWeatherRetryTick((n) => n + 1)}
+                        className="font-semibold underline shrink-0 cursor-pointer"
+                      >
+                        Retry
+                      </button>
+                    </div>
+                  )}
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 pb-5 mb-5 border-b border-[#E2E3D9]">
                     <div>
                       <p className="text-xs text-[#56665C]">Observed Temp</p>
@@ -222,41 +249,50 @@ export function DashboardPage() {
                     </div>
                   </div>
 
-                  <div className="h-48 w-full">
-                    <ResponsiveContainer width="100%" height="100%">
-                      <AreaChart data={hourlyChart} margin={{ top: 6, right: 8, left: -18, bottom: 0 }}>
-                        <XAxis dataKey="hour" tick={{ fontSize: 11, fill: '#56665C' }} interval={3} />
-                        <YAxis tick={{ fontSize: 11, fill: '#56665C' }} unit="°" />
-                        <Tooltip
-                          contentStyle={{
-                            borderRadius: 8,
-                            border: '1px solid #E2E3D9',
-                            fontSize: 12,
-                          }}
-                        />
-                        <Area
-                          type="monotone"
-                          dataKey="temp"
-                          name="Forecast Temp (°C)"
-                          stroke="#143D32"
-                          fill="#B8E36B"
-                          fillOpacity={0.35}
-                          strokeWidth={2}
-                        />
-                        <Area
-                          type="monotone"
-                          dataKey="dew"
-                          name="Dew Point (°C)"
-                          stroke="#56665C"
-                          fill="transparent"
-                          strokeDasharray="4 4"
-                          strokeWidth={1.5}
-                        />
-                      </AreaChart>
-                    </ResponsiveContainer>
-                  </div>
+                  {hasValidSeries ? (
+                    <div className="h-48 w-full min-w-0">
+                      <ResponsiveContainer width="100%" height={192} minWidth={0}>
+                        <AreaChart data={hourlyChart} margin={{ top: 6, right: 8, left: -18, bottom: 0 }}>
+                          <XAxis dataKey="hour" tick={{ fontSize: 11, fill: '#56665C' }} interval={3} />
+                          <YAxis tick={{ fontSize: 11, fill: '#56665C' }} unit="°" />
+                          <Tooltip
+                            contentStyle={{
+                              borderRadius: 8,
+                              border: '1px solid #E2E3D9',
+                              fontSize: 12,
+                            }}
+                          />
+                          <Area
+                            type="monotone"
+                            dataKey="temp"
+                            name="Forecast Temp (°C)"
+                            stroke="#143D32"
+                            fill="#B8E36B"
+                            fillOpacity={0.35}
+                            strokeWidth={2}
+                            connectNulls
+                          />
+                          <Area
+                            type="monotone"
+                            dataKey="dew"
+                            name="Dew Point (°C)"
+                            stroke="#56665C"
+                            fill="transparent"
+                            strokeDasharray="4 4"
+                            strokeWidth={1.5}
+                            connectNulls
+                          />
+                        </AreaChart>
+                      </ResponsiveContainer>
+                    </div>
+                  ) : (
+                    <div className="h-48 w-full rounded-lg border border-dashed border-[#D4D6CA] bg-[#FAF9F3] flex items-center justify-center text-xs text-[#56665C] px-4 text-center">
+                      No hourly temperature forecast points are available for this window yet.
+                    </div>
+                  )}
                   <p className="text-xs text-[#78877D] mt-2 font-mono tabular-nums">
                     Observed {forecast.current.observedAt.replace('T', ' ')} · {forecast.timezone}
+                    {forecast.stale ? ' · stale cached' : forecast.cached ? ' · cached' : ''}
                   </p>
                 </>
               ) : null}

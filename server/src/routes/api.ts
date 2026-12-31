@@ -324,11 +324,21 @@ apiRouter.get(
     const { lat, lon, timezone } = coordsQuerySchema.parse(req.query);
     try {
       const forecast = await fetchWeatherForecast(lat, lon, timezone);
-      res.json({ success: true, current: forecast.current, alerts: forecast.alerts, cached: forecast.cached });
+      res.json({
+        success: true,
+        current: forecast.current,
+        alerts: forecast.alerts,
+        cached: forecast.cached,
+        stale: Boolean(forecast.stale),
+        staleReason: forecast.staleReason || null,
+      });
     } catch (err) {
-      res.status(502).json({
+      const message = err instanceof Error ? err.message : 'Unable to fetch live weather data.';
+      const isRateLimited = /HTTP 429/.test(message);
+      res.status(isRateLimited ? 429 : 502).json({
         success: false,
-        error: err instanceof Error ? err.message : 'Unable to fetch live weather data.',
+        code: isRateLimited ? 'WEATHER_RATE_LIMITED' : 'WEATHER_UPSTREAM_ERROR',
+        error: message,
       });
     }
   })
@@ -342,9 +352,12 @@ apiRouter.get(
       const forecast = await fetchWeatherForecast(lat, lon, timezone);
       res.json({ success: true, forecast });
     } catch (err) {
-      res.status(502).json({
+      const message = err instanceof Error ? err.message : 'Unable to fetch live weather forecast.';
+      const isRateLimited = /HTTP 429/.test(message);
+      res.status(isRateLimited ? 429 : 502).json({
         success: false,
-        error: err instanceof Error ? err.message : 'Unable to fetch live weather forecast.',
+        code: isRateLimited ? 'WEATHER_RATE_LIMITED' : 'WEATHER_UPSTREAM_ERROR',
+        error: message,
       });
     }
   })
@@ -359,9 +372,12 @@ apiRouter.get(
       const history = await fetchWeatherHistory(lat, lon, Number.isFinite(days) ? days : 7, timezone);
       res.json({ success: true, history });
     } catch (err) {
-      res.status(502).json({
+      const message = err instanceof Error ? err.message : 'Unable to fetch historical weather data.';
+      const isRateLimited = /HTTP 429/.test(message);
+      res.status(isRateLimited ? 429 : 502).json({
         success: false,
-        error: err instanceof Error ? err.message : 'Unable to fetch historical weather data.',
+        code: isRateLimited ? 'WEATHER_RATE_LIMITED' : 'WEATHER_UPSTREAM_ERROR',
+        error: message,
       });
     }
   })
