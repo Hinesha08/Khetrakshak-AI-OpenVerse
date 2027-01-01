@@ -1,7 +1,39 @@
 import React, { useEffect, useState } from 'react';
-import { AlertTriangle, CheckCircle2, Info, ShieldAlert, Sprout, X } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, Eye, EyeOff, Info, ShieldAlert, Sprout, X } from 'lucide-react';
 import { FrostRiskLevel, LanguageCode } from '../types/app';
 import { LANGUAGE_LABELS } from '../lib/i18n';
+
+export function PasswordInput({
+  className = '',
+  wrapperClassName = '',
+  disabled,
+  ...props
+}: Omit<React.InputHTMLAttributes<HTMLInputElement>, 'type'> & {
+  wrapperClassName?: string;
+}) {
+  const [visible, setVisible] = useState(false);
+
+  return (
+    <div className={`relative ${wrapperClassName}`}>
+      <input
+        {...props}
+        type={visible ? 'text' : 'password'}
+        disabled={disabled}
+        className={`${className} pr-11`}
+      />
+      <button
+        type="button"
+        disabled={disabled}
+        onClick={() => setVisible((prev) => !prev)}
+        aria-label={visible ? 'Hide password' : 'Show password'}
+        aria-pressed={visible}
+        className="absolute inset-y-0 right-0 px-3 flex items-center justify-center text-[#5A6A60] hover:text-[#143D32] focus:outline-none focus:text-[#143D32] disabled:opacity-50 cursor-pointer"
+      >
+        {visible ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+      </button>
+    </div>
+  );
+}
 
 export function SafeImage({
   src,

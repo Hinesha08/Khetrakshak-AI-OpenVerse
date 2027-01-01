@@ -356,7 +356,7 @@ export function SettingsPage() {
       <div className="bg-white border border-[#E2E3D9] rounded-xl p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
           <h2 className="font-display text-lg font-semibold text-[#101C18]">Account Session</h2>
-          <p className="text-xs text-[#56665C] mt-0.5">Session tokens are kept strictly in browser memory.</p>
+          <p className="text-xs text-[#56665C] mt-0.5">Valid login sessions persist in your browser until you sign out or expire.</p>
         </div>
         <button
           type="button"

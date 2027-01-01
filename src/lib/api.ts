@@ -1,11 +1,38 @@
-// Auth token is held strictly in JS memory (never written to localStorage/sessionStorage).
-let memoryToken: string | null = null;
+const AUTH_TOKEN_KEY = 'khetrakshak_auth_token';
+
+function readStoredToken(): string | null {
+  try {
+    if (typeof localStorage === 'undefined') return null;
+    const saved = localStorage.getItem(AUTH_TOKEN_KEY);
+    return saved && saved.trim().length > 0 ? saved.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+// Keep token synced between JS memory and localStorage so valid sessions survive page reloads.
+let memoryToken: string | null = readStoredToken();
 
 export function setAuthToken(token: string | null): void {
-  memoryToken = token;
+  const clean = token && token.trim().length > 0 ? token.trim() : null;
+  memoryToken = clean;
+  try {
+    if (typeof localStorage !== 'undefined') {
+      if (clean) {
+        localStorage.setItem(AUTH_TOKEN_KEY, clean);
+      } else {
+        localStorage.removeItem(AUTH_TOKEN_KEY);
+      }
+    }
+  } catch {
+    // Non-fatal: in-memory token remains active for this tab.
+  }
 }
 
 export function getAuthToken(): string | null {
+  if (memoryToken) return memoryToken;
+  const stored = readStoredToken();
+  if (stored) memoryToken = stored;
   return memoryToken;
 }
 
@@ -24,8 +51,9 @@ export class ApiError extends Error {
 
 export async function apiRequest<T>(path: string, options: RequestInit = {}): Promise<T> {
   const headers = new Headers(options.headers || {});
-  if (memoryToken) {
-    headers.set('Authorization', `Bearer ${memoryToken}`);
+  const activeToken = getAuthToken();
+  if (activeToken) {
+    headers.set('Authorization', `Bearer ${activeToken}`);
   }
   if (options.body && !(options.body instanceof FormData) && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');

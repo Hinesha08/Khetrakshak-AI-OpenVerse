@@ -1,5 +1,5 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
-import { apiRequest, setAuthToken } from '../lib/api';
+import { apiRequest, getAuthToken, setAuthToken } from '../lib/api';
 import { I18N, Translations } from '../lib/i18n';
 import {
   ActionItem,
@@ -67,7 +67,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [route, setRoute] = useState<string>(() => window.location.pathname || '/');
   const [language, setLangState] = useState<LanguageCode>(readInitialLang);
   const [user, setUser] = useState<SafeUser | null>(null);
-  const [authLoading] = useState(false);
+  const [authLoading, setAuthLoading] = useState<boolean>(() => Boolean(getAuthToken()));
 
   const [farms, setFarms] = useState<Farm[]>([]);
   const [crops, setCrops] = useState<Crop[]>([]);
@@ -160,6 +160,40 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       return farmsRes.farms[0]?.id ?? null;
     });
   }, []);
+
+  // Restore a valid persisted session on page load/refresh
+  useEffect(() => {
+    const existingToken = getAuthToken();
+    if (!existingToken) {
+      setAuthLoading(false);
+      return;
+    }
+    let active = true;
+    apiRequest<{ user: SafeUser }>('/auth/me')
+      .then(async (res) => {
+        if (!active) return;
+        setUser(res.user);
+        if (res.user.language) {
+          setLangState(res.user.language);
+        }
+        try {
+          await refreshWorkspace();
+        } catch {
+          // Non-fatal: keep authenticated user session even if a workspace fetch hiccups
+        }
+      })
+      .catch(() => {
+        if (!active) return;
+        setAuthToken(null);
+        setUser(null);
+      })
+      .finally(() => {
+        if (active) setAuthLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [refreshWorkspace]);
 
   const loginSuccess = useCallback(
     async (token: string, nextUser: SafeUser, redirect?: string) => {

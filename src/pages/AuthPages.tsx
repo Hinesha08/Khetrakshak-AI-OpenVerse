@@ -1,10 +1,10 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { ArrowLeft, AlertCircle, CheckCircle2 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
-import { apiRequest } from '../lib/api';
+import { ApiError, apiRequest } from '../lib/api';
 import { MEDIA_ASSETS } from '../lib/assets';
 import { LanguageCode, SafeUser } from '../types/app';
-import { LanguageSwitcher, SafeImage } from '../components/ui';
+import { LanguageSwitcher, PasswordInput, SafeImage } from '../components/ui';
 
 export function AuthPage({ mode }: { mode: 'login' | 'signup' }) {
   const { navigate, loginSuccess, language, setLanguage, t } = useApp();
@@ -15,6 +15,13 @@ export function AuthPage({ mode }: { mode: 'login' | 'signup' }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+
+  // Keep form view synchronized when navigating between /login and /signup
+  useEffect(() => {
+    setView(mode);
+    setError(null);
+    setNotice(null);
+  }, [mode]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -42,7 +49,11 @@ export function AuthPage({ mode }: { mode: 'login' | 'signup' }) {
         setNotice(res.message);
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Something went wrong.');
+      if (view === 'login' && err instanceof ApiError && err.status === 401) {
+        setError(err.message || 'Invalid email or password. Please check your credentials and try again.');
+      } else {
+        setError(err instanceof Error ? err.message : 'Something went wrong.');
+      }
     } finally {
       setBusy(false);
     }
@@ -111,6 +122,7 @@ export function AuthPage({ mode }: { mode: 'login' | 'signup' }) {
                 <input
                   id="auth-name"
                   type="text"
+                  autoComplete="name"
                   required
                   minLength={2}
                   value={name}
@@ -128,6 +140,7 @@ export function AuthPage({ mode }: { mode: 'login' | 'signup' }) {
               <input
                 id="auth-email"
                 type="email"
+                autoComplete="email"
                 required
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
@@ -156,9 +169,9 @@ export function AuthPage({ mode }: { mode: 'login' | 'signup' }) {
                     </button>
                   )}
                 </div>
-                <input
+                <PasswordInput
                   id="auth-password"
-                  type="password"
+                  autoComplete={view === 'signup' ? 'new-password' : 'current-password'}
                   required
                   minLength={view === 'signup' ? 8 : 1}
                   value={password}
@@ -233,7 +246,7 @@ export function AuthPage({ mode }: { mode: 'login' | 'signup' }) {
           </div>
 
           <p className="mt-6 text-xs text-[#5A6A60] text-center leading-relaxed">
-            Running in local workspace mode with salted password hashing and in-memory session tokens (Firebase setup was skipped).
+            Running in local workspace mode with salted password hashing and persistent session tokens (Firebase setup was skipped).
           </p>
         </div>
 

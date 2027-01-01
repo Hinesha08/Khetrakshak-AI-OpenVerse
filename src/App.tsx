@@ -18,7 +18,7 @@ import { PathshalaPage } from './pages/PathshalaPage';
 import { NotificationsPage, ProfilePage, SettingsPage } from './pages/UtilityPages';
 
 function RouteRenderer() {
-  const { route, isAuthenticated } = useApp();
+  const { route, isAuthenticated, authLoading } = useApp();
 
   if (route === '/') return <LandingPage />;
   if (route === '/login') return <AuthPage mode="login" />;
@@ -30,6 +30,15 @@ function RouteRenderer() {
       </AppShell>
     ) : (
       <PathshalaPage />
+    );
+  }
+
+  // Wait for persisted session verification before redirecting to login
+  if (authLoading) {
+    return (
+      <div className="min-h-screen bg-[#F7F6EF] flex items-center justify-center px-6">
+        <p className="text-sm font-medium text-[#143D32]">Restoring your workspace session...</p>
+      </div>
     );
   }
 
