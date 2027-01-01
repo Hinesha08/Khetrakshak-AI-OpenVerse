@@ -61,9 +61,17 @@ export const env = {
   mlInferenceTimeoutMs: clampNumber(process.env.ML_INFERENCE_TIMEOUT_MS, 45000, 1000, 60000),
   mlConfidenceThreshold: clampNumber(process.env.ML_CONFIDENCE_THRESHOLD, 0.65, 0, 1),
   openMeteoBaseUrl: (process.env.OPEN_METEO_BASE_URL || 'https://api.open-meteo.com/v1').trim().replace(/\/+$/, ''),
+  databaseUrl: (process.env.DATABASE_URL || '').trim(),
+  databaseSsl: (process.env.DATABASE_SSL || '').trim().toLowerCase(),
   sessionSecret,
   smsGatewayConfigured: Boolean(process.env.SMS_API_KEY && process.env.SMS_SENDER_ID),
 };
+
+export function setSessionSecret(nextSecret: string): void {
+  if (nextSecret && nextSecret.trim().length >= 32) {
+    env.sessionSecret = nextSecret.trim();
+  }
+}
 
 let sharedAiClient: GoogleGenAI | null = null;
 

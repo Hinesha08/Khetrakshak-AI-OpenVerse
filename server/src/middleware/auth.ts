@@ -1,5 +1,5 @@
 import { Request, Response, NextFunction } from 'express';
-import { readDb, toSafeUser } from '../config/store';
+import { isPostgresEnabled, readDb, refreshDbFromPostgres, toSafeUser } from '../config/store';
 import { SafeUser } from '../types/index';
 import { extractBearerToken, verifySessionToken } from '../utils/security';
 
@@ -20,10 +20,26 @@ export function requireAuth(req: AuthenticatedRequest, res: Response, next: Next
   }
   const db = readDb();
   const user = db.users.find((u) => u.id === payload.sub);
-  if (!user) {
+  if (user) {
+    req.user = toSafeUser(user);
+    next();
+    return;
+  }
+
+  if (!isPostgresEnabled()) {
     res.status(401).json({ success: false, error: 'Account not found. Please sign in again.' });
     return;
   }
-  req.user = toSafeUser(user);
-  next();
+
+  refreshDbFromPostgres()
+    .then((fresh) => {
+      const found = fresh.users.find((u) => u.id === payload.sub);
+      if (!found) {
+        res.status(401).json({ success: false, error: 'Account not found. Please sign in again.' });
+        return;
+      }
+      req.user = toSafeUser(found);
+      next();
+    })
+    .catch(next);
 }

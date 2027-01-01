@@ -1,7 +1,15 @@
 import { Router, Response, NextFunction } from 'express';
 import multer from 'multer';
 import { env } from '../config/env';
-import { readDb, toSafeUser, writeDb } from '../config/store';
+import {
+  getStorageMode,
+  isPostgresEnabled,
+  isUniqueViolation,
+  readDb,
+  refreshDbFromPostgres,
+  toSafeUser,
+  writeDbAsync,
+} from '../config/store';
 import { AuthenticatedRequest, requireAuth } from '../middleware/auth';
 import { AssistantError, generateAssistantReply } from '../services/assistantService';
 import { explainDiseaseReport, ExplainerError } from '../services/diseaseExplainer';
@@ -74,6 +82,7 @@ apiRouter.get('/health', (_req, res) => {
     service: 'khetrakshak-api',
     mlConfigured: Boolean(env.mlInferenceUrl),
     geminiConfigured: Boolean(env.geminiApiKey),
+    storageMode: getStorageMode(),
   });
 });
 
@@ -93,7 +102,7 @@ apiRouter.get('/integrations/status', (_req, res) => {
         supportedCrops: [...SUPPORTED_ML_CROPS],
       },
       sms: { configured: env.smsGatewayConfigured },
-      storageMode: 'local_workspace',
+      storageMode: getStorageMode(),
     },
   });
 });
@@ -126,7 +135,15 @@ apiRouter.post(
       updatedAt: now,
     };
     db.users.push(user);
-    writeDb(db);
+    try {
+      await writeDbAsync(db);
+    } catch (err) {
+      if (isUniqueViolation(err)) {
+        res.status(409).json({ success: false, error: 'An account with this email already exists.' });
+        return;
+      }
+      throw err;
+    }
     const token = signSessionToken(user.id);
     res.status(201).json({ success: true, token, user: toSafeUser(user) });
   })
@@ -136,8 +153,12 @@ apiRouter.post(
   '/auth/login',
   asyncHandler(async (req, res) => {
     const data = loginSchema.parse(req.body);
-    const db = readDb();
-    const user = db.users.find((u) => u.email.trim().toLowerCase() === data.email);
+    let db = readDb();
+    let user = db.users.find((u) => u.email.trim().toLowerCase() === data.email);
+    if (!user && isPostgresEnabled()) {
+      db = await refreshDbFromPostgres();
+      user = db.users.find((u) => u.email.trim().toLowerCase() === data.email);
+    }
     if (!user || !verifyPassword(data.password, user.passwordHash)) {
       res.status(401).json({ success: false, error: 'Invalid email or password.' });
       return;
@@ -189,7 +210,7 @@ apiRouter.put(
       ...data,
       updatedAt: new Date().toISOString(),
     };
-    writeDb(db);
+    await writeDbAsync(db);
     res.json({ success: true, profile: toSafeUser(db.users[idx]) });
   })
 );
@@ -216,7 +237,7 @@ apiRouter.post(
       updatedAt: now,
     };
     db.farms.push(farm);
-    writeDb(db);
+    await writeDbAsync(db);
     res.status(201).json({ success: true, farm });
   })
 );
@@ -237,7 +258,7 @@ apiRouter.put(
       ...data,
       updatedAt: new Date().toISOString(),
     };
-    writeDb(db);
+    await writeDbAsync(db);
     res.json({ success: true, farm: db.farms[idx] });
   })
 );
@@ -254,7 +275,7 @@ apiRouter.delete(
     }
     const [removed] = db.farms.splice(idx, 1);
     db.crops = db.crops.filter((c) => !(c.farmId === removed.id && c.userId === req.user!.id));
-    writeDb(db);
+    await writeDbAsync(db);
     res.json({ success: true, deletedId: removed.id });
   })
 );
@@ -286,7 +307,7 @@ apiRouter.post(
       updatedAt: now,
     };
     db.crops.push(crop);
-    writeDb(db);
+    await writeDbAsync(db);
     res.status(201).json({ success: true, crop });
   })
 );
@@ -312,7 +333,7 @@ apiRouter.put(
       ...data,
       updatedAt: new Date().toISOString(),
     };
-    writeDb(db);
+    await writeDbAsync(db);
     res.json({ success: true, crop: db.crops[idx] });
   })
 );
@@ -458,7 +479,7 @@ apiRouter.post(
       db.actionItems.unshift(action);
     }
 
-    writeDb(db);
+    await writeDbAsync(db);
     res.status(201).json({ success: true, report });
   })
 );
@@ -586,7 +607,7 @@ apiRouter.post(
         });
       }
 
-      writeDb(db);
+      await writeDbAsync(db);
       res.status(201).json({ success: true, report });
     } catch (err) {
       if (err instanceof MlServiceError) {
@@ -672,7 +693,7 @@ apiRouter.put(
       return;
     }
     db.actionItems[idx].completed = !db.actionItems[idx].completed;
-    writeDb(db);
+    await writeDbAsync(db);
     res.json({ success: true, action: db.actionItems[idx] });
   })
 );
@@ -755,7 +776,7 @@ apiRouter.post(
       };
       db.chatHistory.push(userMsg, assistantMsg);
       db.chatHistory = db.chatHistory.slice(-200);
-      writeDb(db);
+      await writeDbAsync(db);
 
       res.json({
         success: true,
@@ -800,7 +821,7 @@ apiRouter.put(
       return;
     }
     db.alerts[idx].isRead = true;
-    writeDb(db);
+    await writeDbAsync(db);
     res.json({ success: true, alert: db.alerts[idx] });
   })
 );
