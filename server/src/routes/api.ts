@@ -618,14 +618,21 @@ apiRouter.post(
     }
 
     try {
-      const explanation = await explainDiseaseReport(report, data.language);
+      const { explanation, provider, fallbackReason } = await explainDiseaseReport(
+        report,
+        data.language
+      );
       res.json({
         success: true,
         reportId: report.id,
         language: data.language,
         explanation,
+        provider,
+        ...(fallbackReason ? { fallbackReason } : {}),
         disclaimer:
-          'Plain-language explanation of the saved ML scan report only. Does not replace or override the classifier or a qualified agronomist.',
+          provider === 'fallback'
+            ? 'Structured summary generated from the saved ML report because live Gemini AI is unavailable. Does not replace or override the classifier or a qualified agronomist.'
+            : 'Plain-language explanation of the saved ML scan report only. Does not replace or override the classifier or a qualified agronomist.',
       });
     } catch (err) {
       if (err instanceof ExplainerError) {
@@ -717,7 +724,7 @@ apiRouter.post(
       .map((m) => ({ role: m.role, content: m.content }));
 
     try {
-      const { reply, contextSummary } = await generateAssistantReply({
+      const { reply, contextSummary, provider, fallbackReason } = await generateAssistantReply({
         message: data.message,
         language,
         farm,
@@ -750,7 +757,13 @@ apiRouter.post(
       db.chatHistory = db.chatHistory.slice(-200);
       writeDb(db);
 
-      res.json({ success: true, userMessage: userMsg, assistantMessage: assistantMsg });
+      res.json({
+        success: true,
+        provider,
+        ...(fallbackReason ? { fallbackReason } : {}),
+        userMessage: userMsg,
+        assistantMessage: assistantMsg,
+      });
     } catch (err) {
       if (err instanceof AssistantError) {
         res.status(err.statusCode).json({
