@@ -104,7 +104,7 @@ apiRouter.post(
   asyncHandler(async (req, res) => {
     const data = signupSchema.parse(req.body);
     const db = readDb();
-    const existing = db.users.find((u) => u.email.toLowerCase() === data.email);
+    const existing = db.users.find((u) => u.email.trim().toLowerCase() === data.email);
     if (existing) {
       res.status(409).json({ success: false, error: 'An account with this email already exists.' });
       return;
@@ -137,7 +137,7 @@ apiRouter.post(
   asyncHandler(async (req, res) => {
     const data = loginSchema.parse(req.body);
     const db = readDb();
-    const user = db.users.find((u) => u.email.toLowerCase() === data.email);
+    const user = db.users.find((u) => u.email.trim().toLowerCase() === data.email);
     if (!user || !verifyPassword(data.password, user.passwordHash)) {
       res.status(401).json({ success: false, error: 'Invalid email or password.' });
       return;

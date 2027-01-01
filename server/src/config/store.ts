@@ -8,6 +8,16 @@ export function getDataDir(): string {
   return configured ? path.resolve(configured) : path.resolve(process.cwd(), 'server', 'data');
 }
 
+export function isCustomDataDirConfigured(): boolean {
+  return Boolean((process.env.DATA_DIR || '').trim());
+}
+
+if (process.env.NODE_ENV === 'production' && !isCustomDataDirConfigured()) {
+  console.warn(
+    `[Store] DATA_DIR env var is not set; persisting accounts to ${getStorePath()}. On ephemeral hosts like Render without a Persistent Disk, redeploys/restarts will reset user accounts.`
+  );
+}
+
 export function getStorePath(): string {
   const dir = getDataDir();
   return path.resolve(dir, 'store.json');
@@ -66,7 +76,11 @@ export function readDb(): DatabaseSchema {
     };
     loadedFromPath = storePath;
     return memoryDb;
-  } catch {
+  } catch (err) {
+    console.error(
+      `[Store] Failed reading ${storePath}:`,
+      err instanceof Error ? err.message : 'Unknown error'
+    );
     memoryDb = { ...EMPTY_DB };
     loadedFromPath = storePath;
     return memoryDb;

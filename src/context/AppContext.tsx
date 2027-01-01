@@ -1,5 +1,5 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
-import { apiRequest, getAuthToken, setAuthToken } from '../lib/api';
+import { apiRequest, getAuthToken, isAuthUnauthorizedError, setAuthToken } from '../lib/api';
 import { I18N, Translations } from '../lib/i18n';
 import {
   ActionItem,
@@ -182,10 +182,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           // Non-fatal: keep authenticated user session even if a workspace fetch hiccups
         }
       })
-      .catch(() => {
+      .catch((err) => {
         if (!active) return;
-        setAuthToken(null);
-        setUser(null);
+        // Only clear persisted session on genuine HTTP 401 (expired/invalid/deleted).
+        // Keep token intact on transient 502/503/504 cold starts or network hiccups.
+        if (isAuthUnauthorizedError(err)) {
+          setAuthToken(null);
+          setUser(null);
+        }
       })
       .finally(() => {
         if (active) setAuthLoading(false);

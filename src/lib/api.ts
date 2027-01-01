@@ -49,6 +49,10 @@ export class ApiError extends Error {
   }
 }
 
+export function isAuthUnauthorizedError(err: unknown): boolean {
+  return err instanceof ApiError && err.status === 401;
+}
+
 export async function apiRequest<T>(path: string, options: RequestInit = {}): Promise<T> {
   const headers = new Headers(options.headers || {});
   const activeToken = getAuthToken();

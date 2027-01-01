@@ -6,6 +6,7 @@ import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { createApp } from '../src/app';
 import { resetStoreCacheForTests } from '../src/config/store';
+import { ApiError, isAuthUnauthorizedError } from '../../src/lib/api';
 
 let tempDataDir = '';
 const origDataDir = process.env.DATA_DIR;
@@ -202,5 +203,35 @@ describe('Authentication Persistence, Session Restore & Isolation', () => {
       headers: { Authorization: `Bearer ${otherBody.token}` },
     });
     assert.equal(delAttempt.status, 404);
+  });
+
+  it('normalizes whitespace/case on login & duplicate signup and clears tokens only on 401', async () => {
+    const dupWithSpaces = await fetch(`${baseUrl}/api/auth/signup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Siddhi Space Dup',
+        email: '  SIDDHI@EXAMPLE.COM  ',
+        password: 'StrongPassword123!',
+      }),
+    });
+    assert.equal(dupWithSpaces.status, 409);
+
+    const loginWithSpaces = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: '  SIDDHI@EXAMPLE.COM  ',
+        password: 'StrongPassword123!',
+      }),
+    });
+    assert.equal(loginWithSpaces.status, 200);
+    const body = (await loginWithSpaces.json()) as { user: { id: string } };
+    assert.equal(body.user.id, siddhiUserId);
+
+    assert.equal(isAuthUnauthorizedError(new ApiError('Unauthorized', 401)), true);
+    assert.equal(isAuthUnauthorizedError(new ApiError('Bad Gateway', 502)), false);
+    assert.equal(isAuthUnauthorizedError(new ApiError('Service Unavailable', 503)), false);
+    assert.equal(isAuthUnauthorizedError(new TypeError('Failed to fetch')), false);
   });
 });
